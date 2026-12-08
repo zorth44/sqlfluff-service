@@ -11,10 +11,17 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import Base
-from app.models.database import LintingJob, LintingTask, LintingViolation
+from app.models.database import (
+    LintingJob,
+    LintingTask,
+    LintingViolation,
+    RuleDefinition,
+)
 from app.schemas.common import JobStatusEnum, SubmissionTypeEnum, TaskStatusEnum
+from app.services.rule_severity_mapper import RuleSeverityMapper
 from app.worker.processor import (
     LeaseLostError,
+    _apply_severity_mapping,
     _commit_success_with_violations,
     process_sql_file,
 )
@@ -210,3 +217,101 @@ class TestProcessSqlFileLeaseAbandon:
         assert result["status"] == "abandoned"
         mock_job_update.assert_not_called()
         fm.cleanup_stale_result_files.assert_not_called()
+
+
+class TestSeverityMappingCriticalViolations:
+    @patch(
+        "app.worker.processor.build_line_map",
+        return_value={1: "SELECT 1", 2: "SELECT 2"},
+    )
+    def test_blocker_and_critical_update_summary_and_task_critical_violations(
+        self, mock_line_map, db_session, mock_managed_db
+    ):
+        RuleSeverityMapper.clear_cache()
+        for rule_def in (
+            RuleDefinition(
+                rule_code="BOC_MUBA_1008",
+                rule_name="CTE 重复引用",
+                applicable_tech_stack=["hive"],
+                severity_level="BLOCKER",
+                is_active=True,
+            ),
+            RuleDefinition(
+                rule_code="BOC_MUBA_1009",
+                rule_name="JOIN ON 嵌套函数",
+                applicable_tech_stack=["hive"],
+                severity_level="CRITICAL",
+                is_active=True,
+            ),
+            RuleDefinition(
+                rule_code="BOC_MUBA_1007",
+                rule_name="CTE UNION ALL 重复扫描",
+                applicable_tech_stack=["hive"],
+                severity_level="MAJOR",
+                is_active=True,
+            ),
+        ):
+            db_session.add(rule_def)
+        db_session.commit()
+
+        job, task = _create_job_task(db_session, lease_token="good-lease")
+        job.dialect = "hive"
+        db_session.commit()
+
+        # 模拟子进程返回：未连 DB，severity_level 全为 None，summary.critical_violations_count 为 0
+        analysis_result = {
+            "summary": {
+                "total_violations": 3,
+                "critical_violations_count": 0,
+            },
+            "violations": [
+                {
+                    "code": "BOC_MUBA_1008",
+                    "line_no": 1,
+                    "line_pos": 1,
+                    "description": "blocker issue",
+                    "severity": "warning",
+                    "severity_level": None,
+                },
+                {
+                    "code": "BOC_MUBA_1009",
+                    "line_no": 2,
+                    "line_pos": 1,
+                    "description": "critical issue",
+                    "severity": "warning",
+                    "severity_level": None,
+                },
+                {
+                    "code": "BOC_MUBA_1007",
+                    "line_no": 2,
+                    "line_pos": 5,
+                    "description": "major issue",
+                    "severity": "warning",
+                    "severity_level": None,
+                },
+            ],
+        }
+
+        _apply_severity_mapping(db_session, analysis_result, dialect="hive")
+        assert analysis_result["summary"]["critical_violations_count"] == 2
+        assert analysis_result["violations"][0]["severity_level"] == "BLOCKER"
+        assert analysis_result["violations"][1]["severity_level"] == "CRITICAL"
+        assert analysis_result["violations"][2]["severity_level"] == "MAJOR"
+
+        with patch("sqlalchemy.orm.session.Session.add_all"):
+            _commit_success_with_violations(
+                task_id=task.task_id,
+                job=job,
+                lease_token="good-lease",
+                analysis_result=analysis_result,
+                result_path=f"results/{job.job_id}/{task.task_id}/good-lease.json",
+                line_count=10,
+                sql_file_abs_path="/tmp/a.sql",
+            )
+
+        refreshed = db_session.query(LintingTask).filter_by(task_id=task.task_id).one()
+        assert refreshed.critical_violations == 2
+        assert refreshed.severity_blocker == 1
+        assert refreshed.severity_critical == 1
+        assert refreshed.severity_major == 1
+        RuleSeverityMapper.clear_cache()

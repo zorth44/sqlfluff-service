@@ -216,7 +216,7 @@ def _apply_severity_mapping(
     analysis_result: Dict[str, Any],
     dialect: Optional[str] = None,
 ) -> None:
-    """用 RuleSeverityMapper 给 violations 打 severity_level"""
+    """用 RuleSeverityMapper 给 violations 打 severity_level，并同步重算 summary 严重违规数"""
     try:
         severity_map = RuleSeverityMapper.get_mapping_for_dialect(
             db, dialect or "ansi"
@@ -227,6 +227,18 @@ def _apply_severity_mapping(
                 code = v.get("code")
                 if code in severity_map:
                     v["severity_level"] = severity_map[code]
+
+        # 子进程分析阶段不连 DB，summary.critical_violations_count 初始恒为 0；
+        # 补齐 severity_level 后同步重算 BLOCKER + CRITICAL 数量，确保 JSON 和入库一致。
+        summary = analysis_result.get("summary")
+        if isinstance(summary, dict):
+            summary["critical_violations_count"] = sum(
+                1
+                for v in violations
+                if isinstance(v, dict)
+                and isinstance(v.get("severity_level"), str)
+                and v["severity_level"].upper() in ("BLOCKER", "CRITICAL")
+            )
     except Exception as e:
         logger.warning(f"Failed to apply severity mapping: {e}")
 
@@ -289,7 +301,6 @@ def _commit_success_with_violations(
 
         summary = analysis_result.get("summary", {})
         total_violations = summary.get("total_violations", 0)
-        critical_violations_count = summary.get("critical_violations_count", 0)
 
         try:
             severity_statistics = calculate_severity_statistics_from_result(
@@ -305,6 +316,15 @@ def _commit_success_with_violations(
                 "CRITICAL": 0,
                 "UNKNOWN": total_violations,
             }
+
+        critical_violations_count = (
+            severity_statistics["BLOCKER"] + severity_statistics["CRITICAL"]
+        )
+        if (
+            critical_violations_count == 0
+            and summary.get("critical_violations_count", 0) > 0
+        ):
+            critical_violations_count = summary["critical_violations_count"]
 
         now = datetime.utcnow()
         update_values = {
