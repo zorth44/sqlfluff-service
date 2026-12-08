@@ -1,0 +1,27 @@
+# Runtime pins for the ops-console backend.
+# All packages resolve to cp312 manylinux x86_64/aarch64 wheels (no compiler needed).
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+pymysql==1.1.1
+cryptography==44.0.0
+httpx==0.28.1
+pydantic==2.10.4
+pydantic-settings==2.7.0
+python-multipart==0.0.20
+
+# Wheel-bearing transitive dependencies pinned explicitly so linux/arm64 builds
+# never fall back to an sdist.
+uvloop==0.21.0
+httptools==0.6.4
+watchfiles==1.0.3
+websockets==14.1
+python-dotenv==1.0.1
+pyyaml==6.0.2
+greenlet==3.1.1
+starlette==0.41.3
+anyio==4.7.0
+
+# Test / lint tooling (kept here per foundation contract).
+pytest==8.3.4
+ruff==0.8.4

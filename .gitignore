@@ -1,0 +1,83 @@
+# ---------------------------------------------------------------------------
+# SQL 核验运维台 / SQLFluff Ops Console — repository ignores
+# ---------------------------------------------------------------------------
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+build/
+*.egg-info/
+*.egg
+.installed.cfg
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
+frontend/playwright-report/
+frontend/test-results/
+frontend/e2e/test-results/
+frontend/e2e/playwright-report/
+.pnpm-store/
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+
+# Secrets / local configuration (never commit real credentials)
+.env
+.env.*
+!deploy/.env.example
+deploy/.env
+*.pem
+*.key
+*.p12
+secrets/
+
+# Local data, SQLite databases, backups
+data/
+.dev-data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Offline wheelhouse contents are large build artefacts; keep the directory.
+deploy/offline/wheelhouse/*
+!deploy/offline/wheelhouse/.gitkeep
+
+# Build / transport artefacts
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+dist/
+release/
+
+# Logs
+*.log
+logs/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

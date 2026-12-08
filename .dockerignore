@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------------------
+# Docker build context — keep it small and never ship secrets into images.
+# NOTE: frontend/dist is intentionally NOT ignored: the `runtime-prebuilt`
+# target uses it for fully air-gapped builds (see deploy/offline/README.md).
+# deploy/offline/wheelhouse is also intentionally included for offline builds.
+# ---------------------------------------------------------------------------
+
+.git
+.gitignore
+.gitattributes
+.github
+
+# Editors / OS
+.idea
+.vscode
+.DS_Store
+Thumbs.db
+
+# Python caches, virtualenvs, test artefacts
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.venv
+**/venv
+**/.tox
+**/.nox
+**/*.egg-info
+**/.coverage
+**/htmlcov
+**/coverage.xml
+
+# Tests and docs do not belong in the runtime image
+tests
+**/tests
+**/test-results
+**/playwright-report
+
+# Frontend dependencies / caches (source and dist are kept)
+**/node_modules
+**/.pnpm-store
+frontend/.vite
+frontend/coverage
+frontend/e2e
+
+# Secrets and local environment
+.env
+**/.env
+**/*.pem
+**/*.key
+**/*.p12
+secrets
+
+# Local data / databases / backups
+data
+.dev-data
+backups
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
+
+# Transport / build artefacts
+**/*.tar
+**/*.tar.gz
+**/*.tgz
+**/*.zip
+**/*.log
+release
+
+# Not needed by any build stage
+scripts
+deploy/nginx
+deploy/offline/README.md
+deploy/offline/build-wheelhouse.sh
+docs
+README.md
+Makefile

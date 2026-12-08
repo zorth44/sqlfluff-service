@@ -1,0 +1,78 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sqlfluff-ops-console"
+version = "0.1.0"
+description = "SQL 核验运维台 — read-only operations console for sqlfluff-service"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+  "fastapi==0.115.6",
+  "uvicorn[standard]==0.34.0",
+  "sqlalchemy==2.0.36",
+  "pymysql==1.1.1",
+  "cryptography==44.0.0",
+  "httpx==0.28.1",
+  "pydantic==2.10.4",
+  "pydantic-settings==2.7.0",
+  "python-multipart==0.0.20",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==8.3.4",
+  "pytest-asyncio==0.25.0",
+  "pytest-cov==6.0.0",
+  "ruff==0.8.4",
+  "mypy==1.14.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "C4", "RUF"]
+ignore = [
+  "E501",       # line length is handled by the formatter
+  "RUF001",     # full-width Chinese punctuation is intentional
+  "RUF012",
+  "RUF022",     # __all__ keeps logical grouping, not lexical order
+  "RUF023",
+  "UP038",      # isinstance(x, A | B) is fine on Python 3.11+
+]
+
+[tool.ruff.lint.per-file-ignores]
+"app/store/models.py" = ["N806"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI dependency/query declarations in argument defaults are the canonical
+# pattern; B008 would otherwise flag every route signature.
+extend-immutable-calls = [
+  "fastapi.Depends",
+  "fastapi.Query",
+  "fastapi.Path",
+  "fastapi.Header",
+  "fastapi.Body",
+  "app.api.deps.require_perm",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["../tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+filterwarnings = ["error::DeprecationWarning:app.*"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+ignore_missing_imports = true
+plugins = ["pydantic.mypy"]

@@ -1,0 +1,5 @@
+-r requirements.txt
+
+pytest-asyncio==0.25.0
+pytest-cov==6.0.0
+mypy==1.14.0

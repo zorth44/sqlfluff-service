@@ -1,0 +1,2 @@
+# Placeholder so `COPY ${WHEELHOUSE}/ /wheels/` always has a valid source.
+# Populate with deploy/offline/build-wheelhouse.sh (wheels are .gitignored).

@@ -1,0 +1,119 @@
+# ===========================================================================
+# SQL 核验运维台 / SQLFluff Ops Console — nginx reverse proxy sample
+# ===========================================================================
+# 放置位置 / Install:
+#   cp deploy/nginx/ops-console.conf.sample /etc/nginx/conf.d/ops-console.conf
+#   nginx -t && systemctl reload nginx
+#
+# 配套应用配置 / Matching app settings (deploy/.env):
+#   OPS_BIND_ADDR=127.0.0.1
+#   OPS_COOKIE_SECURE=true              # HTTPS 时；纯 HTTP 内网只能设为 false
+#   FORWARDED_ALLOW_IPS=<nginx 来源 IP/CIDR>
+#   OPS_AUTH_MODE=proxy + OPS_PROXY_TRUSTED_CIDRS=<nginx 来源>  # 如启用代理认证
+#
+# 本文件必须位于 nginx 的 http {} 上下文中（conf.d 默认如此），
+# 因此顶部的 map 是合法的。
+# ===========================================================================
+
+# WebSocket 升级；普通 HTTP / SSE 请求得到 "close"。
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+upstream ops_console {
+    server 127.0.0.1:8080;
+}
+
+server {
+    listen 80;
+    server_name ops-console.intra;
+
+    # 生产启用 TLS 时取消下面两行注释，并注释掉上面的 listen 80。
+    # listen 443 ssl;
+    # http2 on;
+    # ssl_certificate     /etc/nginx/tls/ops-console.crt;
+    # ssl_certificate_key /etc/nginx/tls/ops-console.key;
+    # ssl_protocols TLSv1.2 TLSv1.3;
+    # ssl_session_cache shared:SSL:10m;
+    # ssl_session_timeout 1d;
+
+    server_tokens off;
+
+    # 演练场请求体最大 1 MiB；留出 JSON 包装余量。
+    client_max_body_size 2m;
+
+    # ------------------------- 安全响应头 / Security headers ----------------
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    # CSP 说明：index.html 在首屏前执行一段内联主题脚本（避免主题闪烁），
+    # 因此 script-src 需要 'unsafe-inline'。若前端改为外置主题脚本，
+    # 可收紧为 script-src 'self' 并移除 'unsafe-inline'。
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'" always;
+
+    # 仅在 HTTPS 下启用 HSTS；确认全站 HTTPS 后再打开。
+    # add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    # ------------------------- 健康检查 / Liveness --------------------------
+    # 不经过代理认证，供负载均衡/监控使用；只返回控制台自身存活状态。
+    location = /ops-api/v1/healthz {
+        access_log off;
+        proxy_pass http://ops_console;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # ------------------------- 主入口 / Main location -----------------------
+    location / {
+        # ---- 可选：代理认证 (oauth2-proxy / SSO) --------------------------
+        # 启用后，应用侧设置：
+        #   OPS_AUTH_MODE=proxy
+        #   OPS_PROXY_HEADER=X-Auth-Request-User
+        #   OPS_PROXY_TRUSTED_CIDRS=<nginx 来源 IP/CIDR>
+        # 同时注释下面“清空客户端头”的 proxy_set_header。
+        #
+        # auth_request /_auth;
+        # auth_request_set $auth_user $upstream_http_x_auth_request_user;
+        #
+        # 防伪造：默认清空客户端传入的身份头；启用代理认证时改为
+        #   proxy_set_header X-Auth-Request-User $auth_user;
+        proxy_set_header X-Auth-Request-User "";
+
+        proxy_pass http://ops_console;
+        proxy_http_version 1.1;
+
+        # WebSocket / SSE：保持长连接，禁用缓冲，避免事件被 nginx 攒住。
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 60s;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+
+        # 保留应用返回的 JSON 错误信封，不要让 nginx 替换成 HTML。
+        proxy_redirect off;
+        proxy_intercept_errors off;
+    }
+
+    # ---- 可选：代理认证子请求示例 (oauth2-proxy) ---------------------------
+    # location = /_auth {
+    #     internal;
+    #     proxy_pass http://127.0.0.1:4180/oauth2/auth;
+    #     proxy_pass_request_body off;
+    #     proxy_set_header Content-Length "";
+    #     proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
+    #     proxy_set_header X-Real-IP $remote_addr;
+    # }
+}

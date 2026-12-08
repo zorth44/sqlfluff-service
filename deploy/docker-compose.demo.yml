@@ -1,0 +1,53 @@
+# ---------------------------------------------------------------------------
+# Demo overlay — local and self-contained. No MySQL or external services are
+# used at runtime (the first image build still needs PyPI/npm, or use the
+# offline wheelhouse/prebuilt flow).
+#
+#   ./scripts/demo.sh
+#   # or:
+#   docker compose -f deploy/docker-compose.yml \
+#                  -f deploy/docker-compose.demo.yml up --build
+#
+# Credentials are intentionally public: admin / demo-admin-123.
+# NEVER use this overlay in production.
+# ---------------------------------------------------------------------------
+
+services:
+  ops-console:
+    environment:
+      OPS_DEMO_MODE: "true"
+      OPS_DEMO_SEED: "true"
+      # Destructive reseed on every boot is opt-in only.
+      OPS_DEMO_RESET_ON_START: "false"
+
+      OPS_AUTH_MODE: "local"
+      OPS_ALLOW_INSECURE: "false"
+      OPS_MUTATIONS_ENABLED: "true"
+      # Demo is served over plain HTTP on localhost, so the session cookie
+      # cannot carry the Secure attribute.
+      OPS_COOKIE_SECURE: "false"
+
+      OPS_BOOTSTRAP_ADMIN_USER: "admin"
+      OPS_BOOTSTRAP_ADMIN_PASSWORD: "demo-admin-123"
+
+      # All state stays inside the ops-data volume under /data/demo.
+      CONSOLE_DATABASE_URL: "sqlite:////data/demo/console.db"
+      SERVICE_DATABASE_URL: "sqlite:////data/demo/service.db"
+
+      OPS_ALLOW_PRIVATE_TARGETS: "true"
+      OPS_PLAYGROUND_ENABLED: "true"
+      OPS_DEMO_CHAOS: "false"
+      OPS_LOG_LEVEL: "INFO"
+
+    # Seeding ~35k violations on a small ARM64 host can exceed the default
+    # 20 s start period; give the demo first boot more headroom.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/ops-api/v1/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3

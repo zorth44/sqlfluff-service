@@ -1,0 +1,84 @@
+# ---------------------------------------------------------------------------
+# SQL 核验运维台 / SQLFluff Ops Console — hardened single-container stack
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Configuration lives in deploy/.env (copy deploy/.env.example). The file is
+# optional so demo mode works without any local edits.
+#
+# ARM64: the image is multi-arch (linux/amd64, linux/arm64). On an ARM64 host
+# `docker compose build` builds natively; for cross/multi-arch releases use
+# scripts/build-image.sh. Never pin `platform:` here, otherwise Docker may
+# silently run the amd64 image under QEMU on ARM64.
+# ---------------------------------------------------------------------------
+
+name: sqlfluff-ops-console
+
+services:
+  ops-console:
+    image: ${OPS_IMAGE:-sqlfluff-ops-console:local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      # runtime = build SPA with pnpm; runtime-prebuilt = air-gapped (dist/).
+      target: ${OPS_BUILD_TARGET:-runtime}
+      args:
+        PIP_NO_INDEX: ${PIP_NO_INDEX:-0}
+        WHEELHOUSE: ${WHEELHOUSE:-deploy/offline/wheelhouse}
+
+    # Bind to loopback by default: expose only through nginx / an ingress.
+    # Set OPS_BIND_ADDR=0.0.0.0 only when a firewall protects the port.
+    ports:
+      - "${OPS_BIND_ADDR:-127.0.0.1}:${OPS_PORT:-8080}:8080"
+
+    # Compose v2.24+ long syntax; absence of deploy/.env is not an error.
+    env_file:
+      - path: .env
+        required: false
+
+    environment:
+      TZ: UTC
+      OPS_DATA_DIR: /data
+      OPS_STATIC_DIR: /app/static
+      # Fixed in-container port; OPS_PORT above only changes the host mapping.
+      OPS_PORT: "8080"
+      # Uvicorn trusts X-Forwarded-* only from these peers. Set this to the
+      # nginx/ingress address or the Docker bridge CIDR when proxied.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+
+    volumes:
+      - ops-data:/data
+
+    # Hardening: immutable root filesystem, no Linux capabilities, no privilege
+    # escalation. SQLite lives on the local named volume (never NFS).
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nodev,nosuid,noexec,size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/ops-api/v1/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  ops-data:

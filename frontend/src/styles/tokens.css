@@ -1,0 +1,163 @@
+/* ==========================================================================
+   SQL 核验运维台 — design tokens
+   Graphite is the default; Porcelain is the warm-light alternate.
+   Every surface, rule, and severity color is defined here once. Components
+   must never hard-code a color outside this file.
+   ========================================================================== */
+
+:root,
+[data-theme='graphite'] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg: #0a0c0f;
+  --panel: #101318;
+  --panel-2: #151a21;
+  --panel-3: #1a2029;
+  --line: #222a34;
+  --line-strong: #2e3945;
+
+  /* Ink */
+  --text: #e7ecf3;
+  --text-muted: #8c97a8;
+  /* Faint is the smallest label color; kept ≥4.5:1 on panel and panel-2. */
+  --text-faint: #7a8494;
+
+  /* Accent */
+  --accent: #8b8cf0;
+  --accent-strong: #a5a6ff;
+  --accent-ink: #aeb0ff;
+  --accent-soft: rgba(139, 140, 240, 0.14);
+  --on-accent: #0a0c0f;
+
+  /* Signals */
+  --ok: #3ddc97;
+  --ok-ink: #5fe6ac;
+  --ok-soft: color-mix(in srgb, var(--ok) 13%, transparent);
+  --warn: #e6a23c;
+  --warn-ink: #f0bb6e;
+  --warn-soft: color-mix(in srgb, var(--warn) 13%, transparent);
+  --danger: #f56c6c;
+  --danger-ink: #ff9292;
+  --danger-soft: color-mix(in srgb, var(--danger) 13%, transparent);
+  --danger-solid: #f56c6c;
+  --danger-solid-hover: #e35f5f;
+  --on-danger: #16090a;
+
+  /* Severity — canonical order: BLOCKER > CRITICAL > MAJOR > MINOR > INFO > UNKNOWN */
+  --sev-blocker: #c0392b;
+  --sev-blocker-ink: #ff9385;
+  --sev-critical: #f56c6c;
+  --sev-critical-ink: #ff9d9d;
+  --sev-major: #e6a23c;
+  --sev-major-ink: #f0be70;
+  --sev-minor: #409eff;
+  --sev-minor-ink: #7fbaff;
+  --sev-info: #909399;
+  --sev-info-ink: #b4b9c2;
+  --sev-unknown: #6b7280;
+  --sev-unknown-ink: #9aa4b2;
+
+  /* Chart chrome */
+  --chart-grid: rgba(231, 236, 243, 0.06);
+  --chart-axis: #7a8494;
+  --chart-cursor: rgba(231, 236, 243, 0.06);
+
+  /* Structure */
+  --focus: #8b8cf0;
+  --scrim: rgba(4, 6, 9, 0.68);
+  --hover-overlay: rgba(231, 236, 243, 0.035);
+  --selection: rgba(139, 140, 240, 0.28);
+  --track: rgba(231, 236, 243, 0.055);
+  --grid-line: rgba(231, 236, 243, 0.045);
+  --hatch-line: rgba(231, 236, 243, 0.3);
+  --overlay-panel: #12161c;
+  --shadow-overlay:
+    0 24px 64px -24px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(255, 255, 255, 0.02) inset;
+  --shadow-card: none;
+
+  /* Type */
+  --font-sans:
+    ui-sans-serif, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace;
+
+  /* Geometry */
+  --radius: 6px;
+  --radius-sm: 4px;
+  --radius-xs: 3px;
+  --row: 32px;
+  --row-comfortable: 40px;
+  --rail: 232px;
+  --ribbon: 44px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur: 140ms;
+}
+
+[data-theme='porcelain'] {
+  color-scheme: light;
+
+  --bg: #f7f7f5;
+  --panel: #ffffff;
+  --panel-2: #f1f2ef;
+  --panel-3: #e9eae6;
+  --line: #dddcd6;
+  --line-strong: #c9c8c0;
+
+  --text: #1b1e24;
+  --text-muted: #5a616b;
+  /* Faint is the smallest label color; kept ≥4.5:1 on panel and panel-2. */
+  --text-faint: #666d77;
+
+  --accent: #5b5bd6;
+  --accent-strong: #4646c4;
+  --accent-ink: #4b4bc8;
+  --accent-soft: rgba(91, 91, 214, 0.1);
+  --on-accent: #ffffff;
+
+  --ok: #0f9d6b;
+  --ok-ink: #0a7d55;
+  --ok-soft: color-mix(in srgb, var(--ok) 10%, transparent);
+  --warn: #b7791f;
+  --warn-ink: #8a5a12;
+  --warn-soft: color-mix(in srgb, var(--warn) 11%, transparent);
+  --danger: #d64545;
+  --danger-ink: #b93333;
+  --danger-soft: color-mix(in srgb, var(--danger) 9%, transparent);
+  --danger-solid: #c43d3d;
+  --danger-solid-hover: #a93333;
+  --on-danger: #ffffff;
+
+  --sev-blocker: #9e2b20;
+  --sev-blocker-ink: #8f2117;
+  --sev-critical: #d64545;
+  --sev-critical-ink: #b93333;
+  --sev-major: #b7791f;
+  --sev-major-ink: #8a5a12;
+  --sev-minor: #2f6fbf;
+  --sev-minor-ink: #245a9e;
+  --sev-info: #6b7280;
+  --sev-info-ink: #565e6a;
+  --sev-unknown: #8a9099;
+  --sev-unknown-ink: #5f6670;
+
+  --chart-grid: rgba(27, 30, 36, 0.08);
+  --chart-axis: #666d77;
+  --chart-cursor: rgba(27, 30, 36, 0.05);
+
+  --focus: #5b5bd6;
+  --scrim: rgba(27, 30, 36, 0.32);
+  --hover-overlay: rgba(27, 30, 36, 0.035);
+  --selection: rgba(91, 91, 214, 0.18);
+  --track: rgba(27, 30, 36, 0.07);
+  --grid-line: rgba(27, 30, 36, 0.05);
+  --hatch-line: rgba(27, 30, 36, 0.32);
+  --overlay-panel: #ffffff;
+  --shadow-overlay:
+    0 24px 64px -32px rgba(27, 30, 36, 0.3),
+    0 1px 2px rgba(27, 30, 36, 0.06);
+  --shadow-card: none;
+}
