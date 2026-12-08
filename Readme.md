@@ -167,6 +167,7 @@ bash scripts/status.sh
 | `POST` | `/jobs` | 创建 Job（`sql_content` 或已上传的 `zip_file_path`） |
 | `POST` | `/jobs/upload` | 创建 Job（表单上传 ZIP 或提交 SQL） |
 | `POST` | `/jobs/create-from-extracted` | 从已解压目录创建 Job |
+| `POST` | `/jobs/{job_id}/cancel` | 取消 Job：未开始的任务标记为失败，执行中的任务跑完为止 |
 | `GET` | `/jobs` | 按 `job_id` 查询详情 |
 | `GET` | `/jobs/list`、`/jobs/search` | 列表 / 搜索 |
 | `GET` | `/jobs/statistics` | Job 统计 |

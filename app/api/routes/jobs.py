@@ -17,7 +17,7 @@ from app.api.deps import (
 from app.services.job_service import JobService
 from app.schemas.job import (
     JobCreateRequest, JobCreateWithUploadRequest, JobCreateFromExtractedRequest, JobCreateResponse, JobDetailResponse,
-    JobListResponse, JobSummary, JobStatistics, JobTaskIdsResponse
+    JobListResponse, JobSummary, JobStatistics, JobTaskIdsResponse, JobCancelResponse
 )
 from app.schemas.violation import JobViolationsResponse, JobStatisticsResponse
 from app.schemas.common import JobStatusEnum, SubmissionTypeEnum
@@ -416,6 +416,39 @@ async def get_job_task_ids(
     except Exception as e:
         api_logger.error(f"查询Job任务ID列表失败: {job_id}, 错误: {e}")
         raise handle_service_exception(e, "查询任务ID列表")
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=JobCancelResponse)
+async def cancel_job(
+    job_id: str,
+    job_service: JobService = Depends(get_job_service)
+):
+    """
+    取消核验工作
+    
+    将 Job 下所有尚未开始（PENDING）的任务标记为 FAILURE，使其不再被 Worker 领取。
+    正在执行中的任务不会被打断，会正常跑完并保留结果；Job 最终可能为
+    FAILED、PARTIALLY_COMPLETED 或 COMPLETED。
+    
+    已结束的 Job（COMPLETED / PARTIALLY_COMPLETED）不能取消，返回 409。
+    """
+    try:
+        # 验证job_id格式
+        job_id = validate_job_id(job_id)
+        
+        api_logger.info(f"取消Job: {job_id}")
+        
+        # 调用业务服务执行取消
+        response = await job_service.cancel_job(job_id)
+        
+        api_logger.info(f"Job取消成功: {job_id}, 状态: {response.status}")
+        return response
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        api_logger.error(f"取消Job失败: {job_id}, 错误: {e}")
+        raise handle_service_exception(e, "取消核验工作")
 
 
 # ============= Violations 相关接口 =============

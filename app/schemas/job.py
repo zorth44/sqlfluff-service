@@ -458,6 +458,26 @@ class JobCreateResponse(BaseModel):
         }
 
 
+class JobCancelResponse(BaseModel):
+    """取消核验工作响应模型"""
+    job_id: str = Field(description="工作ID")
+    status: JobStatusEnum = Field(
+        description="取消后的工作状态；仍有任务在执行时为 PROCESSING，待其结束后再聚合为最终状态"
+    )
+    cancelled_tasks: int = Field(description="本次被取消（标记为 FAILURE）的未执行任务数")
+    running_tasks: int = Field(description="仍在执行、将被允许跑完并保留结果的任务数")
+    
+    class Config:
+        schema_extra = {
+            "example": {
+                "job_id": "job-d8b8a7e0-4f7f-4f7b-8f1e-8e6a1e8e6a1e",
+                "status": "PROCESSING",
+                "cancelled_tasks": 120,
+                "running_tasks": 4
+            }
+        }
+
+
 class JobSummary(BaseModel):
     """工作摘要信息"""
     job_id: str = Field(description="工作ID")

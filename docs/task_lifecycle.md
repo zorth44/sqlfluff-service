@@ -144,6 +144,18 @@ Worker 心跳超时只会将 `worker_registry` 中的 Worker 标记为 `DEAD`，
 
 `POST /tasks/retry` 仅/违规统计及违规明细，将 Task 重置为可立即领取的 `PENDING`，并把父 Job 调整为 `PROCESSING`。人工重试会将自动重试计数清零。
 
+### 人工取消
+
+`POST /jobs/{job_id}/cancel` 用于停止积压的 Job，不新增状态：
+
+- Job 下所有 `PENDING` 的 Task 被标记为 `FAILURE`，`error_message` 为「任务已取消（Job被取消，未执行）」，Worker 不会再领取它们。
+- `IN_PROGRESS` 的 Task 不打断，正常跑完并保留结果。因此 Job 可能最终为 `FAILED`（没有成功结果）、`PARTIALLY_COMPLETED`（部分成功）或 `COMPLETED`。
+- Job 仍在 `ACCEPTED` / `EXPANDING`（尚无 Task）时直接置为 `FAILED`，不再展开。
+- 取消后会立即按 Task 聚合一次 Job 状态；若仍有 Task 在执行，Job 保持 `PROCESSING`，最后一个 Task 完成后聚合为最终状态。
+- `COMPLETED` / `PARTIALLY_COMPLETED` 的 Job 不能取消，返回 `409 Conflict`。
+
+被取消的 Task 状态为 `FAILURE`，可被 `POST /tasks/retry` 重新放回队列。
+
 ## 8. 结果获取与观测
 
 客户端可轮询 `GET /jobs?job_id=...` 查看 Job 状态和子任务摘要，或通过 `GET /tasks?task_id=...` 查询单个 Task。Task 成功后可读取：
@@ -183,4 +195,5 @@ Worker 心跳超时只会将 `worker_registry` 中的 Worker 标记为 `DEAD`，
 | SQLFluff 分析、结果与违规提交 | `app/worker/processor.py` |
 | 失败分类与退避 | `app/worker/retry.py` |
 | Job 状态聚合和对账 | `app/services/job_status.py` |
+| 人工取消 | `app/api/routes/jobs.py`、`app/services/job_service.py` |
 | 手工重试 | `app/api/routes/tasks.py`、`app/services/task_service.py` |

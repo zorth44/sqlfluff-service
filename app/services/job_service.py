@@ -15,9 +15,11 @@ import asyncio
 from app.models.database import LintingJob, LintingTask
 from app.schemas.job import (
     JobCreateRequest, JobCreateResponse, JobDetailResponse, 
-    JobSummary, JobStatistics, TaskSummary
+    JobSummary, JobStatistics, TaskSummary, JobCancelResponse
 )
-from app.schemas.common import PaginationResponse, JobStatusEnum, SubmissionTypeEnum
+from app.schemas.common import (
+    PaginationResponse, JobStatusEnum, SubmissionTypeEnum, TaskStatusEnum
+)
 from app.core.exceptions import JobException, FileException, ErrorCode
 from app.core.logging import service_logger
 from app.utils.uuid_utils import generate_job_id, generate_task_id
@@ -25,6 +27,10 @@ from app.utils.file_utils import FileManager
 from app.config.settings import get_settings
 
 settings = get_settings()
+
+# 取消说明文案。注意不能包含「跳过无效的SQL文件」，该文案会被 Job 聚合逻辑视为需忽略的任务。
+CANCELLED_TASK_MESSAGE = "任务已取消（Job被取消，未执行）"
+CANCELLED_JOB_MESSAGE = "Job已取消，未执行的任务已标记为失败"
 
 
 class JobService:
@@ -302,6 +308,101 @@ class JobService:
         except Exception as e:
             self.db.rollback()
             self.logger.error(f"更新Job状态失败: {job_id}, 错误: {e}")
+            if isinstance(e, JobException):
+                raise
+            raise JobException(ErrorCode.JOB_UPDATE_FAILED, job_id, str(e))
+    
+    async def cancel_job(self, job_id: str) -> JobCancelResponse:
+        """
+        取消核验工作
+        
+        将 Job 下尚未开始（PENDING）的 Task 标记为 FAILURE，使其不再被 Worker 领取；
+        正在执行（IN_PROGRESS）的 Task 不打断，允许跑完并保留结果。
+        已结束（COMPLETED / PARTIALLY_COMPLETED）的 Job 不能取消。
+        
+        Args:
+            job_id: Job ID
+            
+        Returns:
+            JobCancelResponse: 取消结果，包含取消后的 Job 状态与任务计数
+        """
+        from app.services.job_status import update_job_status_from_tasks
+        
+        try:
+            # 锁定 Job 行，与 Worker 的领取、展开、状态聚合串行执行
+            job = (
+                self.db.query(LintingJob)
+                .filter(LintingJob.job_id == job_id)
+                .with_for_update()
+                .first()
+            )
+            if not job:
+                raise JobException(ErrorCode.JOB_NOT_FOUND, job_id, "Job不存在")
+            
+            if job.status in (JobStatusEnum.COMPLETED, JobStatusEnum.PARTIALLY_COMPLETED):
+                raise JobException(
+                    ErrorCode.JOB_INVALID_STATUS,
+                    job_id,
+                    f"Job已结束，无法取消: {job.status}"
+                )
+            
+            cancelled_count = (
+                self.db.query(LintingTask)
+                .filter(
+                    LintingTask.job_id == job_id,
+                    LintingTask.status == TaskStatusEnum.PENDING,
+                )
+                .update(
+                    {
+                        LintingTask.status: TaskStatusEnum.FAILURE,
+                        LintingTask.error_message: CANCELLED_TASK_MESSAGE,
+                        LintingTask.finished_at: datetime.utcnow(),
+                        LintingTask.next_attempt_at: None,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            
+            running_count = (
+                self.db.query(LintingTask)
+                .filter(
+                    LintingTask.job_id == job_id,
+                    LintingTask.status == TaskStatusEnum.IN_PROGRESS,
+                )
+                .count()
+            )
+            
+            job.error_message = CANCELLED_JOB_MESSAGE
+            if job.status in (JobStatusEnum.ACCEPTED, JobStatusEnum.EXPANDING):
+                # 尚无 Task（或展开中的 Task 未提交）：直接结束，Worker 不会再展开该 Job
+                job.status = JobStatusEnum.FAILED
+                job.expansion_lease_token = None
+                job.expansion_lease_expires_at = None
+                job.expansion_started_at = None
+            else:
+                # 已有 Task：沿用 Worker 的聚合规则。
+                # 无在执行的 Task 时立即得到终态；否则保持 PROCESSING，
+                # 由最后一个在执行的 Task 完成后聚合为最终状态。
+                update_job_status_from_tasks(self.db, job_id, lock=False)
+            
+            response = JobCancelResponse(
+                job_id=job_id,
+                status=job.status,
+                cancelled_tasks=cancelled_count,
+                running_tasks=running_count,
+            )
+            
+            self.db.commit()
+            
+            self.logger.info(
+                f"Job取消: {job_id}, 取消任务数: {cancelled_count}, "
+                f"在执行任务数: {running_count}, Job状态: {job.status}"
+            )
+            return response
+            
+        except Exception as e:
+            self.db.rollback()
+            self.logger.error(f"取消Job失败: {job_id}, 错误: {e}")
             if isinstance(e, JobException):
                 raise
             raise JobException(ErrorCode.JOB_UPDATE_FAILED, job_id, str(e))

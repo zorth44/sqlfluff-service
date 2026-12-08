@@ -77,6 +77,48 @@ class TestJobsAPI:
 
         assert response.status_code == 422
 
+    def test_cancel_job(self, client):
+        """测试取消工作：未执行的任务标记为失败，Job 立即结束"""
+        create_response = client.post("/api/v1/jobs", json=_job_payload())
+        job_id = create_response.json()["job_id"]
+
+        response = client.post(f"/api/v1/jobs/{job_id}/cancel")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["job_id"] == job_id
+        assert data["status"] == "FAILED"
+        assert data["cancelled_tasks"] == 1
+        assert data["running_tasks"] == 0
+
+        detail = client.get(f"/api/v1/jobs?job_id={job_id}").json()
+        assert detail["job_status"] == "FAILED"
+
+    def test_cancel_job_twice_is_idempotent(self, client):
+        """重复取消返回成功且不重复计数"""
+        job_id = client.post("/api/v1/jobs", json=_job_payload()).json()["job_id"]
+
+        first = client.post(f"/api/v1/jobs/{job_id}/cancel")
+        second = client.post(f"/api/v1/jobs/{job_id}/cancel")
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert second.json()["cancelled_tasks"] == 0
+
+    def test_cancel_job_not_found(self, client):
+        """测试取消不存在的工作"""
+        response = client.post(
+            "/api/v1/jobs/job-00000000-0000-4000-8000-000000000000/cancel"
+        )
+
+        assert response.status_code == 404
+
+    def test_cancel_job_invalid_id(self, client):
+        """测试取消时 Job ID 格式无效"""
+        response = client.post("/api/v1/jobs/not-a-job-id/cancel")
+
+        assert response.status_code == 400
+
     def test_get_job_with_tasks_pagination(self, client):
         """测试分页查询工作任务"""
         create_response = client.post("/api/v1/jobs", json=_job_payload())
