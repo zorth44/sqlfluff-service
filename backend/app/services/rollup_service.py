@@ -19,6 +19,8 @@ import sqlalchemy as sa
 
 from ..clock import ms_between, parse_ts, utc_now, utc_now_iso
 from ..config import Settings
+from ..source.budget import SourceError
+from ..source.repo import SourceRepo
 from ..store.models import read_model_job_rules, read_model_jobs, read_model_tasks, rows_to_dicts
 from ..store.repos import Repos
 
@@ -127,10 +129,20 @@ def _job_contribution(entry: dict[str, int], row: Mapping[str, Any], *, full: bo
 
 
 class RollupService:
-    def __init__(self, settings: Settings, repos: Repos) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        repos: Repos,
+        source: SourceRepo | None = None,
+    ) -> None:
         self._settings = settings
         self._repos = repos
+        self._source = source
         self._lock = threading.Lock()
+
+    def set_source(self, source: SourceRepo | None) -> None:
+        """Hot-swap the source clock used to pick the rollup anchor day."""
+        self._source = source
 
     # --- public API -------------------------------------------------------
     def run_once(
@@ -142,7 +154,7 @@ class RollupService:
         if not self._lock.acquire(blocking=False):
             return {"skipped": "rollup already running"}
         try:
-            resolved_anchor = (anchor or utc_now()).date()
+            resolved_anchor = (anchor or self._anchor_now()).date()
             results: dict[str, Any] = {}
             for offset in range(max(1, int(days)) - 1, -1, -1):
                 day = (resolved_anchor - timedelta(days=offset)).isoformat()
@@ -175,6 +187,21 @@ class RollupService:
             except Exception:
                 logger.exception("rollup_failed")
             await asyncio.sleep(self._settings.rollup_interval_seconds)
+
+    def _anchor_now(self) -> datetime:
+        """Source wall-clock "now" so the UTC+8 day bucket is never skipped.
+
+        With ``db_now`` in CST, console UTC during 00:00-08:00 still points at
+        yesterday; anchoring on ``db_now`` computes today's bucket.  Without a
+        source clock, ``utc_now() + 14 h`` covers every UTC+8 "today" as a
+        conservative fallback (an extra future bucket is harmless).
+        """
+        if self._source is not None:
+            try:
+                return self._source.clock().db_now
+            except SourceError:
+                pass
+        return utc_now() + timedelta(hours=14)
 
     # --- one day ----------------------------------------------------------
     def _compute_day(self, day: str) -> dict[str, Any]:

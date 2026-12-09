@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,15 @@ from .api.middleware import DegradedState, install_middlewares
 from .api.rate_limit import SlidingWindowRateLimiter
 from .api.routers import build_router
 from .api.singleflight import SingleFlightTTLCache
-from .clock import console_iso, heartbeat_age_s, parse_ts, utc_now, utc_now_iso
+from .clock import (
+    SourceClock,
+    classify_worker_state,
+    console_iso,
+    parse_ts,
+    utc_now,
+    utc_now_iso,
+    worker_heartbeat_age_s,
+)
 from .config import Settings, get_settings
 from .errors import ErrorCode, OpsError, install_error_handlers
 from .logging import configure_logging
@@ -39,8 +47,6 @@ from .source.budget import SourceError
 logger = logging.getLogger(__name__)
 
 SESSION_GC_INTERVAL_SECONDS = 300
-_WORKER_ACTIVE_AGE_S = 90
-_WORKER_SILENT_AGE_S = 600
 
 
 def _build_container(
@@ -148,23 +154,6 @@ async def _session_gc_loop(container: AppContainer) -> None:
             logger.exception("session_gc_failed")
 
 
-def _worker_state(
-    status: str, heartbeat_at: datetime | None, *, stopped: bool, now: datetime
-) -> str:
-    if stopped or status.upper() == "STOPPED":
-        return "stopped"
-    if status.upper() == "DEAD":
-        return "dead"
-    age = heartbeat_age_s(heartbeat_at, now)
-    if age is None:
-        return "dead"
-    if age <= _WORKER_ACTIVE_AGE_S:
-        return "active"
-    if age <= _WORKER_SILENT_AGE_S:
-        return "silent"
-    return "dead"
-
-
 def _snapshot_workers_sync(container: AppContainer) -> int:
     source = container.source_repo
     if source is None:
@@ -173,6 +162,10 @@ def _snapshot_workers_sync(container: AppContainer) -> int:
         workers = source.workers()
     except SourceError:
         return 0
+    try:
+        clock: SourceClock | None = source.clock()
+    except SourceError:
+        clock = None
     now = utc_now()
     observed_at = utc_now_iso()
     written = 0
@@ -181,11 +174,20 @@ def _snapshot_workers_sync(container: AppContainer) -> int:
         if not worker_id:
             continue
         heartbeat = parse_ts(worker.get("heartbeat_at"))
-        state = _worker_state(
+        clock_kwargs = {
+            "console_now": now,
+            "db_now": clock.db_now if clock is not None else None,
+            "db_utc_now": clock.db_utc_now if clock is not None else None,
+        }
+        state = classify_worker_state(
             str(worker.get("status") or ""),
             heartbeat,
             stopped=worker.get("stopped_at") is not None,
-            now=now,
+            **clock_kwargs,
+        )
+        age = worker_heartbeat_age_s(heartbeat, **clock_kwargs)
+        console_heartbeat = (
+            now - timedelta(seconds=max(0, int(age))) if age is not None else None
         )
         container.repos.read_model.insert_worker_snapshot(
             worker_id,
@@ -194,7 +196,11 @@ def _snapshot_workers_sync(container: AppContainer) -> int:
             hostname=worker.get("hostname"),
             pid=int(worker.get("pid") or 0),
             status=worker.get("status"),
-            heartbeat_at=console_iso(heartbeat) if heartbeat is not None else None,
+            heartbeat_at=(
+                console_iso(console_heartbeat)
+                if console_heartbeat is not None
+                else None
+            ),
             current_task_count=int(worker.get("current_task_count") or 0),
         )
         written += 1

@@ -26,6 +26,7 @@ from ..deps import (
     request_id_of,
     require_perm,
     source_bounds,
+    source_clock,
     validate_page,
     validate_page_size,
 )
@@ -98,7 +99,9 @@ def _job_filters(
         raise OpsError(
             ErrorCode.VALIDATION_ERROR, "order 无效", details={"field": "order"}
         )
-    start, end = source_bounds(created_from, created_to)
+    start, end = source_bounds(
+        created_from, created_to, clock=source_clock(container)
+    )
     return {
         "statuses": _statuses(status),
         "submission_type": _submission_type(submission_type),

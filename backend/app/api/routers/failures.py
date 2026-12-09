@@ -21,6 +21,7 @@ from ..deps import (
     request_id_of,
     require_perm,
     source_bounds,
+    source_clock,
     validate_page,
     validate_page_size,
 )
@@ -57,7 +58,9 @@ async def list_failures(
 ) -> dict[str, Any]:
     page = validate_page(page)
     page_size = validate_page_size(page_size)
-    start, end = source_bounds(created_from, created_to)
+    start, end = source_bounds(
+        created_from, created_to, clock=source_clock(container)
+    )
     items, total = failure_service.list_failures(
         container,
         failure_classes=failure_class or None,
@@ -83,7 +86,9 @@ async def failure_summary(
     window: Annotated[str, Query()] = "7d",
 ) -> dict[str, Any]:
     _label, days = parse_window_days(window)
-    created_from, created_to = failure_service.failure_window_bounds(days)
+    created_from, created_to = failure_service.failure_window_bounds(
+        days, clock=source_clock(container)
+    )
     return failure_service.failure_summary(
         container, created_from=created_from, created_to=created_to
     )

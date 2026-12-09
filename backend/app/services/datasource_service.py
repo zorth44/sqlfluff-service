@@ -579,6 +579,7 @@ class DatasourceService:
             container.source_datasource_id = datasource_id
             container.source_fingerprint = fingerprint
             container.integrity_service.set_source(runtime.source)
+            container.rollup_service.set_source(runtime.source)
             container.degraded_state.set(
                 runtime.source is None or not container.source_available
             )
@@ -628,6 +629,7 @@ class DatasourceService:
             container.source_datasource_id = None
             container.source_fingerprint = None
             container.integrity_service.set_source(None)
+            container.rollup_service.set_source(None)
             container.degraded_state.set(True)
             if old_engine is not None:
                 old_engine.dispose()

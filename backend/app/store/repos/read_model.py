@@ -257,7 +257,7 @@ class ReadModelRepo:
                     read_model_jobs.c.rules_synced == 0,
                 ),
             )
-            .order_by(read_model_jobs.c.src_created_at.asc(), read_model_jobs.c.job_id.asc())
+            .order_by(read_model_jobs.c.src_created_at.desc(), read_model_jobs.c.job_id.desc())
             .limit(limit)
         )
         with self.engine.connect() as conn:
@@ -332,6 +332,14 @@ class ReadModelRepo:
                 sa.select(read_model_tasks).where(read_model_tasks.c.task_id == task_id)
             ).first()
         return row_to_dict(row) if row is not None else None
+
+    def in_progress_task_ids(self) -> list[str]:
+        """Every task currently marked ``IN_PROGRESS`` in the read model."""
+        stmt = sa.select(read_model_tasks.c.task_id).where(
+            read_model_tasks.c.status == "IN_PROGRESS"
+        )
+        with self.engine.connect() as conn:
+            return [str(row[0]) for row in conn.execute(stmt)]
 
     def list_tasks_for_job(
         self,
@@ -673,7 +681,7 @@ class ReadModelRepo:
             return int(result.inserted_primary_key[0])
 
     def latest_worker_snapshots(self) -> list[dict[str, Any]]:
-        latest = (
+        latest_observed = (
             sa.select(
                 worker_snapshots.c.worker_id.label("worker_id"),
                 sa.func.max(worker_snapshots.c.observed_at).label("max_observed_at"),
@@ -681,15 +689,28 @@ class ReadModelRepo:
             .group_by(worker_snapshots.c.worker_id)
             .subquery()
         )
-        stmt = (
-            sa.select(worker_snapshots)
+        # Two writers (the dedicated snapshot loop and the poller) can record
+        # the same ``observed_at``; picking MAX(id) within that timestamp keeps
+        # exactly one row per worker instead of returning duplicates.
+        latest_ids = (
+            sa.select(
+                worker_snapshots.c.worker_id.label("worker_id"),
+                sa.func.max(worker_snapshots.c.id).label("max_id"),
+            )
             .join(
-                latest,
+                latest_observed,
                 sa.and_(
-                    worker_snapshots.c.worker_id == latest.c.worker_id,
-                    worker_snapshots.c.observed_at == latest.c.max_observed_at,
+                    worker_snapshots.c.worker_id == latest_observed.c.worker_id,
+                    worker_snapshots.c.observed_at
+                    == latest_observed.c.max_observed_at,
                 ),
             )
+            .group_by(worker_snapshots.c.worker_id)
+            .subquery()
+        )
+        stmt = (
+            sa.select(worker_snapshots)
+            .join(latest_ids, worker_snapshots.c.id == latest_ids.c.max_id)
             .order_by(worker_snapshots.c.worker_id)
         )
         with self.engine.connect() as conn:

@@ -159,11 +159,11 @@ export function TaskDrawer({ taskId, jobId, onClose }: TaskDrawerProps) {
                 {formatDateTime(task.finished_at)}
               </MetaRow>
               <MetaRow label={zh.lease.remaining}>
-                {task.status === 'IN_PROGRESS' ? (
-                  <LeaseCountdown seconds={task.lease_remaining_s} compact />
-                ) : (
-                  <span className="text-faint">{EMPTY}</span>
-                )}
+                <LeaseCountdown
+                  seconds={task.lease_remaining_s}
+                  status={task.status}
+                  compact
+                />
               </MetaRow>
               <MetaRow label="下次尝试">
                 {task.next_attempt_in_s !== null && task.next_attempt_in_s !== undefined

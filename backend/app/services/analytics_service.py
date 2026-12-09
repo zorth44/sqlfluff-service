@@ -3,23 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..api.responses import freshness_payload
-from ..clock import utc_now, utc_now_iso
+from ..clock import utc_now_iso
 from ..errors import ErrorCode, OpsError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..api.deps import AppContainer
 
 
-def _since_day(days: int) -> str:
-    return (utc_now().date() - timedelta(days=max(0, days - 1))).isoformat()
+def _reference_now(container: AppContainer) -> datetime:
+    """Source ``db_now`` (falling back to console UTC when degraded)."""
+    from ..api.deps import db_now
+
+    return db_now(container)
 
 
-def _midpoint_day(days: int) -> str:
-    return (utc_now().date() - timedelta(days=max(0, days // 2))).isoformat()
+def _since_day(reference: datetime, days: int) -> str:
+    return (reference.date() - timedelta(days=max(0, days - 1))).isoformat()
+
+
+def _midpoint_day(reference: datetime, days: int) -> str:
+    return (reference.date() - timedelta(days=max(0, days // 2))).isoformat()
 
 
 def trends(
@@ -31,7 +38,9 @@ def trends(
     dialect: str | None = None,
 ) -> dict[str, Any]:
     points = container.repos.rollups.trends(
-        since_day=_since_day(days), product=product, dialect=dialect
+        since_day=_since_day(_reference_now(container), days),
+        product=product,
+        dialect=dialect,
     )
     return {
         "window": window,
@@ -50,10 +59,11 @@ def scorecards(
     limit: int = 100,
     sort: str = "violations",
 ) -> dict[str, Any]:
+    reference = _reference_now(container)
     rows = container.repos.rollups.scorecards(
         dim_type=dim,
-        since_day=_since_day(days),
-        midpoint_day=_midpoint_day(days),
+        since_day=_since_day(reference, days),
+        midpoint_day=_midpoint_day(reference, days),
         limit=max(1, min(limit, 100)),
         sort=sort,
     )
@@ -87,7 +97,7 @@ def sla(
     group_by: str,
 ) -> dict[str, Any]:
     rows = container.repos.rollups.sla(
-        since_day=_since_day(days), group_by=group_by
+        since_day=_since_day(_reference_now(container), days), group_by=group_by
     )
     cleaned = [
         {
@@ -121,7 +131,7 @@ def rule_hotspots(
     rule_names: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     rows = container.repos.rollups.rule_hotspots(
-        since_day=_since_day(days),
+        since_day=_since_day(_reference_now(container), days),
         product=product,
         dialect=dialect,
         limit=max(1, min(limit, 100)),
@@ -169,7 +179,9 @@ def analytics_csv_rows(
     dialect: str | None = None,
 ) -> list[tuple[Any, ...]]:
     points: Sequence[Mapping[str, Any]] = container.repos.rollups.trends(
-        since_day=_since_day(days), product=product, dialect=dialect
+        since_day=_since_day(_reference_now(container), days),
+        product=product,
+        dialect=dialect,
     )
     return [
         (

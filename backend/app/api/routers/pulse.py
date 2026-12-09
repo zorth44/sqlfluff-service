@@ -20,6 +20,7 @@ from ..deps import (
     freshness_for,
     get_container,
     require_perm,
+    source_clock,
     window_since_day,
 )
 from ._shared import (
@@ -143,7 +144,8 @@ async def pulse_overview(
     latest = points[-1] if points else {}
     previous = points[-2] if len(points) > 1 else {}
     sla_rows = container.repos.rollups.sla(
-        since_day=window_since_day(7), group_by="overall"
+        since_day=window_since_day(7, clock=source_clock(container)),
+        group_by="overall",
     )
     queue_p95 = sla_rows[0]["queue_p95_ms"] if sla_rows else None
     failure_spark = [

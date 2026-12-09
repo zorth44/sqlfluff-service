@@ -306,7 +306,7 @@ async def bootstrap(settings: Settings) -> BootstrapContext:
 
     poller = Poller(settings, source, repos)
     health_poller = HealthPoller(settings, service_client, repos)
-    rollup_service = RollupService(settings, repos)
+    rollup_service = RollupService(settings, repos, source=source)
     integrity_service = IntegrityService(settings, repos, source)
     retention_service = RetentionService(settings, repos)
     demo_service = DemoService(settings, console_engine, repos)

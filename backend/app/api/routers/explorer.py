@@ -17,7 +17,7 @@ from ...errors import ErrorCode, OpsError
 from ...services.auth_service import AuthIdentity
 from ...source.dialect import DIALECT_NONE, dialect_name
 from ...source.guard import SourceWriteAttempt, ensure_single_read_statement
-from ..deps import AppContainer, get_container, list_response, require_perm
+from ..deps import AppContainer, db_now, get_container, list_response, require_perm
 
 router = APIRouter(tags=["explorer"])
 
@@ -102,6 +102,7 @@ async def search_tasks(
         order=order,
         page=page,
         page_size=page_size,
+        reference_now=db_now(container),
     )
     return list_response(
         items,
@@ -141,6 +142,7 @@ async def export_tasks_csv(
         only_blocking=only_blocking,
         window_days=window_days,
         can_read_sql_text=_can_read_sql_text(identity),
+        reference_now=db_now(container),
     )
     return StreamingResponse(
         chunks, media_type=CSV_CONTENT_TYPE, headers=_csv_headers(masked=False)
@@ -182,6 +184,7 @@ async def search_violations(
         page=page,
         page_size=page_size,
         can_read_sql_text=can_read,
+        reference_now=db_now(container),
     )
     return list_response(
         items,
@@ -223,6 +226,7 @@ async def export_violations_csv(
         boc_batch_number=boc_batch_number,
         window_days=window_days,
         can_read_sql_text=can_read,
+        reference_now=db_now(container),
     )
     return StreamingResponse(
         chunks, media_type=CSV_CONTENT_TYPE, headers=_csv_headers(masked=not can_read)

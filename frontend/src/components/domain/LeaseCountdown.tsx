@@ -1,11 +1,17 @@
 import { Timer } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { zh } from '@/i18n/zh-CN';
-import { formatDurationSec } from '@/lib/format';
+import { EMPTY, formatDurationSec } from '@/lib/format';
 
 export interface LeaseCountdownProps {
   /** Server-provided `lease_remaining_s`; never derived from timestamps. */
   seconds: number | null | undefined;
+  /**
+   * Task status when the caller has it. Completed tasks keep their expired
+   * lease columns in the source database, so a lease must never render a
+   * countdown unless the task is still `IN_PROGRESS`.
+   */
+  status?: string | null;
   label?: string;
   compact?: boolean;
   className?: string;
@@ -17,7 +23,17 @@ export interface LeaseCountdownProps {
  * visual cue. Red under 15 s, amber under 60 s. Re-keyed when the server value
  * changes so the animation restarts from truth.
  */
-export function LeaseCountdown({ seconds, label, compact = false, className }: LeaseCountdownProps) {
+export function LeaseCountdown({
+  seconds,
+  status,
+  label,
+  compact = false,
+  className,
+}: LeaseCountdownProps) {
+  if (status !== undefined && status !== null && status !== 'IN_PROGRESS') {
+    return <span className={cn('mono text-[10px] text-faint', className)}>{EMPTY}</span>;
+  }
+
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
     return <span className={cn('mono text-[10px] text-faint', className)}>{zh.lease.none}</span>;
   }

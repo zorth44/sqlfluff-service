@@ -57,12 +57,25 @@ def jobs_after_row_id(after_row_id: int, limit: int = 500) -> sa.Select[Any]:
     )
 
 
+def latest_jobs(limit: int = 500) -> sa.Select[Any]:
+    """Cold-start hydration: newest jobs first (cursor advances to the head)."""
+    return (
+        sa.select(linting_jobs)
+        .order_by(linting_jobs.c.id.desc())
+        .limit(int(limit))
+    )
+
+
 def jobs_nonterminal(limit: int = 2000) -> sa.Select[Any]:
-    """Active refresh: every job the workers can still change."""
+    """Active refresh: every job the workers can still change.
+
+    Newest first so freshly submitted active jobs are never starved by a long
+    tail of stuck historical rows.
+    """
     return (
         sa.select(linting_jobs)
         .where(linting_jobs.c.status.in_(ACTIVE_STATUSES))
-        .order_by(linting_jobs.c.created_at.asc(), linting_jobs.c.id.asc())
+        .order_by(linting_jobs.c.created_at.desc(), linting_jobs.c.id.desc())
         .limit(int(limit))
     )
 
@@ -230,9 +243,19 @@ def in_progress_tasks(limit: int = IN_PROGRESS_SCAN_LIMIT) -> sa.Select[Any]:
 
 
 def workers(limit: int = 1000) -> sa.Select[Any]:
+    """Live worker registry: RUNNING first, freshest heartbeat next.
+
+    ``worker_registry`` accumulates historical ``DEAD``/``STOPPED`` rows, so a
+    plain ``worker_id`` ordering could truncate newly registered RUNNING
+    workers out of the 1000-row cap.
+    """
     return (
         sa.select(worker_registry)
-        .order_by(worker_registry.c.worker_id.asc())
+        .order_by(
+            sa.case((worker_registry.c.status == "RUNNING", 0), else_=1),
+            worker_registry.c.heartbeat_at.desc(),
+            worker_registry.c.worker_id.asc(),
+        )
         .limit(int(limit))
     )
 
@@ -440,6 +463,15 @@ def task_statuses(task_ids: Sequence[str]) -> sa.Select[Any]:
             sa.select(linting_tasks.c.task_id, linting_tasks.c.status).where(_never())
         )
     return sa.select(linting_tasks.c.task_id, linting_tasks.c.status).where(
+        _in_chunks(linting_tasks.c.task_id, task_ids)
+    )
+
+
+def tasks_by_ids(task_ids: Sequence[str]) -> sa.Select[Any]:
+    """Full task rows for read-model reconciliation (chunked by the repo)."""
+    if not task_ids:
+        return sa.select(linting_tasks).where(_never())
+    return sa.select(linting_tasks).where(
         _in_chunks(linting_tasks.c.task_id, task_ids)
     )
 
@@ -665,6 +697,7 @@ __all__ = [
     "lane_expired",
     "lane_null_lease",
     "lane_running",
+    "latest_jobs",
     "oldest_pending",
     "queue_backoff",
     "queue_claimable",
@@ -680,6 +713,7 @@ __all__ = [
     "task_detail",
     "task_statuses",
     "task_violations",
+    "tasks_by_ids",
     "tasks_non_success",
     "unreclaimable_expansion_lease",
     "unreclaimable_task_lease",

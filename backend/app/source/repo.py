@@ -223,6 +223,12 @@ class SourceRepo:
             "jobs_nonterminal", queries.jobs_nonterminal(limit), max_rows=limit
         )
 
+    def latest_jobs(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Newest jobs by row id (cold-start hydration)."""
+        return self.fetch_rows(
+            "latest_jobs", queries.latest_jobs(limit), max_rows=limit
+        )
+
     def jobs_by_ids(self, job_ids: Sequence[str]) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for chunk in _chunks(job_ids):
@@ -406,6 +412,17 @@ class SourceRepo:
                 if row.get("task_id") is not None:
                     statuses[str(row["task_id"])] = str(row.get("status") or "")
         return statuses
+
+    def tasks_by_ids(self, task_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Full task rows by id, used to retire stale read-model rows."""
+        rows: list[dict[str, Any]] = []
+        for chunk in _chunks(task_ids):
+            rows.extend(
+                self.fetch_rows(
+                    "tasks_by_ids", queries.tasks_by_ids(chunk), max_rows=len(chunk)
+                )
+            )
+        return rows
 
     def task_violations(
         self, task_id: str, *, after_id: int = 0, limit: int = 500

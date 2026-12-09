@@ -570,7 +570,9 @@ def task_summary_from_source(row: Mapping[str, Any], *, db_now: datetime) -> dic
     }
 
 
-def task_summary_from_read_model(row: Mapping[str, Any], *, db_now: datetime) -> dict[str, Any]:
+def task_summary_from_read_model(
+    row: Mapping[str, Any], *, db_now: datetime | None = None
+) -> dict[str, Any]:
     status = str(row.get("status") or TaskStatus.PENDING.value)
     total = row.get("total_violations")
     severity = _severity_for_task(
@@ -1319,10 +1321,12 @@ def list_job_summaries(
     return [build_job_summary(row, db_now=db_now) for row in rows], total
 
 
-def job_bounds_default() -> tuple[str, str]:
-    end = utc_now()
-    start = end - timedelta(days=7)
-    return source_iso(start), source_iso(end)
+def job_bounds_default(
+    *, reference_now: datetime | None = None
+) -> tuple[str, str | None]:
+    """Default source wall-clock window (last 7 days, no artificial upper cut)."""
+    reference = reference_now or utc_now()
+    return source_iso(reference - timedelta(days=7)), None
 
 
 __all__ = [

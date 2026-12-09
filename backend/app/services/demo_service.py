@@ -70,7 +70,7 @@ class DemoService:
                 )
                 Poller(self._settings, source, self._repos).run_initial_sync_sync()
                 initial["rollup"] = RollupService(
-                    self._settings, self._repos
+                    self._settings, self._repos, source=source
                 ).run_once()
                 client = DemoServiceClient(
                     self._settings, diagnostics=self._repos.diagnostics

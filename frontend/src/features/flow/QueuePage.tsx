@@ -27,14 +27,8 @@ import {
   formatRatio,
 } from '@/lib/format';
 import { formatDateTime } from '@/lib/time';
+import { deriveLeaseWatch } from './leaseWatch';
 import { describeError } from './shared';
-
-interface LeaseWatchItem {
-  task_id: string;
-  job_id: string;
-  worker_id: string | null;
-  lease_remaining_s: number | null | undefined;
-}
 
 const WORKER_FILTERS: Array<{ value: 'all' | WorkerState; label: string }> = [
   { value: 'all', label: '全部' },
@@ -107,38 +101,10 @@ export default function QueuePage() {
     [workers, workerFilter],
   );
 
-  const leaseWatch = useMemo<LeaseWatchItem[]>(() => {
-    const map = new Map<string, LeaseWatchItem>();
-    for (const lane of lanes) {
-      if (lane.id !== 'running') continue;
-      for (const sample of lane.samples) {
-        map.set(sample.task_id, {
-          task_id: sample.task_id,
-          job_id: sample.job_id,
-          worker_id: sample.worker_id ?? null,
-          lease_remaining_s: sample.lease_remaining_s,
-        });
-      }
-    }
-    for (const worker of workers) {
-      for (const task of worker.tasks) {
-        if (map.has(task.task_id)) continue;
-        map.set(task.task_id, {
-          task_id: task.task_id,
-          job_id: task.job_id,
-          worker_id: task.worker_id ?? worker.worker_id,
-          lease_remaining_s: task.lease_remaining_s,
-        });
-      }
-    }
-    return [...map.values()]
-      .sort(
-        (a, b) =>
-          (a.lease_remaining_s ?? Number.POSITIVE_INFINITY) -
-          (b.lease_remaining_s ?? Number.POSITIVE_INFINITY),
-      )
-      .slice(0, 10);
-  }, [lanes, workers]);
+  const leaseWatch = useMemo(
+    () => deriveLeaseWatch(lanes, workers),
+    [lanes, workers],
+  );
 
   const throughputRows = useMemo(
     () =>

@@ -360,8 +360,20 @@ def parse_window_days(
     return value, days
 
 
-def window_since_day(days: int) -> str:
-    return (utc_now().date() - timedelta(days=max(0, days - 1))).isoformat()
+def window_since_day(
+    days: int,
+    *,
+    clock: SourceClock | None = None,
+    reference_now: datetime | None = None,
+) -> str:
+    """First ``YYYY-MM-DD`` day of an N-day window in the source DB calendar.
+
+    Rollup buckets are keyed by the source wall-clock date, so the window must
+    follow ``db_now``; using console UTC during 00:00-08:00 CST skips today's
+    bucket.
+    """
+    reference = reference_now or (clock.db_now if clock is not None else None) or utc_now()
+    return (reference.date() - timedelta(days=max(0, days - 1))).isoformat()
 
 
 def parse_duration_seconds(value: str | None, *, default_seconds: int = 3600) -> int:
@@ -392,9 +404,20 @@ def parse_duration_seconds(value: str | None, *, default_seconds: int = 3600) ->
     return seconds
 
 
-def _parse_bound(value: str | None, *, end: bool = False) -> datetime | None:
+def _is_aware_timestamp(text: str) -> bool:
+    """True when the user supplied a ``Z``/offset timestamp (UTC family)."""
+    if text.endswith(("Z", "z")):
+        return True
+    # Only the time part can carry an offset; a bare date has no time part.
+    tail = text[10:] if len(text) > 10 else ""
+    return "+" in tail or "-" in tail
+
+
+def _parse_bound(
+    value: str | None, *, end: bool = False
+) -> tuple[datetime | None, bool]:
     if value is None or not str(value).strip():
-        return None
+        return None, False
     text = str(value).strip()
     parsed = parse_ts(text)
     if parsed is None:
@@ -406,7 +429,16 @@ def _parse_bound(value: str | None, *, end: bool = False) -> datetime | None:
     if end and len(text) == 10 and text[4] == "-" and text[7] == "-":
         # A date-only upper bound covers the whole day.
         parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
-    return parsed
+    return parsed, _is_aware_timestamp(text)
+
+
+def _source_clock_offset(clock: SourceClock | None) -> timedelta:
+    """DB wall-clock minus UTC, rounded to the nearest 15 minutes."""
+    if clock is None or clock.db_utc_now is None:
+        return timedelta(0)
+    seconds = (clock.db_now - clock.db_utc_now).total_seconds()
+    quarters = round(seconds / 900.0)
+    return timedelta(minutes=15 * quarters)
 
 
 def source_bounds(
@@ -415,36 +447,64 @@ def source_bounds(
     *,
     default_days: int = 7,
     max_days: int = _MAX_WINDOW_DAYS,
+    clock: SourceClock | None = None,
+    reference_now: datetime | None = None,
 ) -> tuple[str | None, str | None]:
     """Normalize API bounds to source wall-time strings (no ``Z``).
 
     The read model stores source-copied wall times, so bounds must be rendered
-    the same way before lexicographic comparison.  Default window: last 7 days.
+    in the source DB's clock family:
+
+    * default/anchor arithmetic uses ``reference_now`` (source ``db_now``);
+    * an explicit ``Z``/offset bound is converted with the source offset
+      ``db_now - db_utc_now`` before comparison;
+    * when the caller did not supply ``created_to`` the upper bound is left
+      open (``None``) — clamping it to console ``utc_now()`` used to hide the
+      newest 8 hours of CST-stamped rows.
     """
-    start = _parse_bound(created_from)
-    end = _parse_bound(created_to)
-    now = utc_now()
-    if start is None and end is None:
-        start = now - timedelta(days=default_days)
-        end = now
-    elif start is None:
-        start = (end or now) - timedelta(days=default_days)
-    elif end is None:
-        end = now
-    assert start is not None and end is not None
-    if start > end:
-        raise OpsError(
-            ErrorCode.VALIDATION_ERROR,
-            "created_from 不能晚于 created_to",
-            details={"field": "created_from"},
-        )
-    if (end - start) > timedelta(days=max_days):
+    reference = (
+        reference_now or (clock.db_now if clock is not None else None) or utc_now()
+    )
+    offset = _source_clock_offset(clock)
+    start, start_aware = _parse_bound(created_from)
+    end, end_aware = _parse_bound(created_to)
+    if start is not None and start_aware:
+        start = start + offset
+    if end is not None and end_aware:
+        end = end + offset
+
+    from_supplied = start is not None
+    if not from_supplied:
+        start = (end or reference) - timedelta(days=default_days)
+    # ``end`` deliberately stays None when the caller omitted ``created_to``.
+
+    if start is not None and end is not None:
+        if start > end:
+            raise OpsError(
+                ErrorCode.VALIDATION_ERROR,
+                "created_from 不能晚于 created_to",
+                details={"field": "created_from"},
+            )
+        if (end - start) > timedelta(days=max_days):
+            raise OpsError(
+                ErrorCode.VALIDATION_ERROR,
+                f"时间范围不能超过 {max_days} 天",
+                details={"field": "created_from", "max_days": max_days},
+            )
+    elif (
+        from_supplied
+        and start is not None
+        and (reference - start) > timedelta(days=max_days)
+    ):
         raise OpsError(
             ErrorCode.VALIDATION_ERROR,
             f"时间范围不能超过 {max_days} 天",
             details={"field": "created_from", "max_days": max_days},
         )
-    return source_iso(start), source_iso(end)
+    return (
+        source_iso(start) if start is not None else None,
+        source_iso(end) if end is not None else None,
+    )
 
 
 def validate_page_size(page_size: int, *, maximum: int = PAGE_SIZE_MAX) -> int:

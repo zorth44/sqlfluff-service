@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import sqlalchemy as sa
 
 from ..api.responses import freshness_payload
-from ..clock import source_iso, utc_now, utc_now_iso
+from ..clock import SourceClock, source_iso, utc_now, utc_now_iso
 from ..constants import (
     CANCELLED_MARKER,
     RETRY_BATCH_LIMIT,
@@ -113,16 +113,17 @@ def failure_summary(
     container: AppContainer,
     *,
     created_from: str,
-    created_to: str,
+    created_to: str | None,
 ) -> dict[str, Any]:
     join = read_model_tasks.join(
         read_model_jobs, read_model_tasks.c.job_id == read_model_jobs.c.job_id
     )
-    base_conditions = [
+    base_conditions: list[sa.ColumnElement[bool]] = [
         read_model_tasks.c.status == TaskStatus.FAILURE.value,
         read_model_tasks.c.src_created_at >= created_from,
-        read_model_tasks.c.src_created_at <= created_to,
     ]
+    if created_to is not None:
+        base_conditions.append(read_model_tasks.c.src_created_at <= created_to)
     by_class_stmt = (
         sa.select(
             read_model_tasks.c.failure_class,
@@ -541,11 +542,23 @@ def _iso(value: Any) -> str | None:
     return str(value)
 
 
-def failure_window_bounds(days: int) -> tuple[str, str]:
+def failure_window_bounds(
+    days: int,
+    *,
+    clock: SourceClock | None = None,
+    reference_now: datetime | None = None,
+) -> tuple[str, str | None]:
+    """Source wall-clock window for ``/failures/summary``.
+
+    Anchored to source ``db_now`` and left open at the top so failures created
+    in the newest eight hours (CST wall time) are never sliced off.
+    """
     from datetime import timedelta
 
-    now = utc_now()
-    return source_iso(now - timedelta(days=days)), source_iso(now)
+    reference = (
+        reference_now or (clock.db_now if clock is not None else None) or utc_now()
+    )
+    return source_iso(reference - timedelta(days=days)), None
 
 
 __all__ = [

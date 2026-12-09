@@ -18,18 +18,20 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
 
 from ..clock import (
+    SourceClock,
+    classify_worker_state,
     console_iso,
-    heartbeat_age_s,
     parse_ts,
     source_iso,
     utc_now,
     utc_now_iso,
+    worker_heartbeat_age_s,
 )
 from ..config import Settings
 from ..constants import (
@@ -53,6 +55,7 @@ STATE_LAST_POLL_MS = "last_poll_ms"
 STATE_LAST_POLL_ERROR = "last_poll_error"
 STATE_CONSECUTIVE_FAILURES = "consecutive_failures"
 STATE_BACKFILL_CURSOR_ID = "backfill_cursor_id"
+STATE_BACKFILL_HEAD_ID = "backfill_head_id"
 STATE_BACKFILL_STARTED_AT = "backfill_started_at"
 STATE_BACKFILL_DONE = "backfill_done"
 
@@ -83,9 +86,6 @@ _AGGREGATE_FIELDS: tuple[str, ...] = (
     "sev_critical",
     "sev_unknown",
 )
-
-_ACTIVE_WORKER_AGE_S = 90
-_SILENT_WORKER_AGE_S = 600
 
 
 def _dt(value: Any) -> datetime | None:
@@ -200,6 +200,7 @@ class Poller:
             "changed": 0,
             "non_success_tasks": 0,
             "completed_jobs": 0,
+            "in_progress_synced": 0,
             "attribution_open": 0,
             "attribution_closed": 0,
             "worker_snapshots": 0,
@@ -214,19 +215,32 @@ class Poller:
                 self._record_poll_failure("source database is not configured", 0)
                 stats["error"] = "source database is not configured"
                 return stats
-            self._source.clock()  # fetch/probe the source clock (§1.4)
+            clock = self._source.clock()  # fetch/probe the source clock (§1.4)
             now_iso = utc_now_iso()
             cursor = _int(
                 self._repos.operations.get_state_json(STATE_JOB_ROW_ID, 0), 0
             )
 
-            tail_rows = self._source.jobs_after_row_id(cursor, 500)
+            # Cold start: hydrate the newest jobs first so the freshest data is
+            # visible on tick #1 and later ticks tail new rows in real time.
+            # ``run_backfill`` walks older history independently in the
+            # background.
+            cold_start = cursor <= 0
+            tail_rows = (
+                self._source.latest_jobs(500)
+                if cold_start
+                else self._source.jobs_after_row_id(cursor, 500)
+            )
             stats["tail"] = len(tail_rows)
             if tail_rows:
                 self._repos.read_model.upsert_jobs_bulk(
                     [self._job_stub(row, now_iso) for row in tail_rows]
                 )
                 cursor = max(_int(row.get("id")) for row in tail_rows)
+                if cold_start:
+                    self._repos.operations.set_state(
+                        STATE_BACKFILL_HEAD_ID, cursor
+                    )
 
             active_rows = self._source.jobs_nonterminal(2000)
             stats["active"] = len(active_rows)
@@ -266,11 +280,19 @@ class Poller:
 
             stats["completed_jobs"] = self._sync_completion_queue(now_iso)
 
-            attribution_stats = self._sync_attribution(now_iso)
+            in_progress_rows = self._source.in_progress_tasks(
+                IN_PROGRESS_SCAN_LIMIT
+            )
+            stats["in_progress_synced"] = self._reconcile_in_progress(
+                in_progress_rows, now_iso
+            )
+            attribution_stats = self._sync_attribution(
+                now_iso, in_progress=in_progress_rows
+            )
             stats["attribution_open"] = attribution_stats["open"]
             stats["attribution_closed"] = attribution_stats["closed"]
 
-            stats["worker_snapshots"] = self._snapshot_workers_if_due()
+            stats["worker_snapshots"] = self._snapshot_workers_if_due(clock)
 
             duration_ms = int((time.perf_counter() - started) * 1000)
             self._repos.operations.set_state_many(
@@ -493,11 +515,57 @@ class Poller:
             "unmapped_total": unmapped,
         }
 
-    # --- attribution ------------------------------------------------------
-    def _sync_attribution(self, now_iso: str) -> dict[str, int]:
+    # --- attribution / in-progress reconciliation -------------------------
+    def _reconcile_in_progress(
+        self,
+        in_progress: Sequence[Mapping[str, Any]],
+        now_iso: str,
+    ) -> int:
+        """Keep ``read_model_tasks`` in step with live ``IN_PROGRESS`` rows.
+
+        ``tasks_non_success`` never sees a task that completed as ``SUCCESS``,
+        so a ghost ``IN_PROGRESS`` row with a long-past ``lease_expires_at``
+        would otherwise linger until the whole job turns terminal.  Every live
+        in-progress row is upserted, and every read-model row that is no longer
+        in the live set is re-fetched by ``task_id`` so its real terminal state
+        (and cleared lease/claim) lands immediately.
+        """
+        if self._source is None:
+            return 0
+        live_ids = {str(row["task_id"]) for row in in_progress}
+        synced = len(in_progress)
+        if in_progress:
+            self._repos.read_model.upsert_tasks_bulk(
+                [self._task_row(row, {}, now_iso) for row in in_progress]
+            )
+        stale_ids = [
+            task_id
+            for task_id in self._repos.read_model.in_progress_task_ids()
+            if task_id not in live_ids
+        ]
+        for chunk in _chunks(stale_ids, MAX_IN_LIST):
+            rows = self._source.tasks_by_ids(chunk)
+            if not rows:
+                continue
+            worker_map = self._attribution_worker_map(
+                [str(row["task_id"]) for row in rows]
+            )
+            self._repos.read_model.upsert_tasks_bulk(
+                [self._task_row(row, worker_map, now_iso) for row in rows]
+            )
+            synced += len(rows)
+        return synced
+
+    def _sync_attribution(
+        self,
+        now_iso: str,
+        *,
+        in_progress: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, int]:
         if self._source is None:
             return {"open": 0, "closed": 0}
-        in_progress = self._source.in_progress_tasks(IN_PROGRESS_SCAN_LIMIT)
+        if in_progress is None:
+            in_progress = self._source.in_progress_tasks(IN_PROGRESS_SCAN_LIMIT)
         present: set[tuple[str, str]] = set()
         worker_map: dict[str, str] = {}
         for row in in_progress:
@@ -586,7 +654,7 @@ class Poller:
                 )
 
     # --- worker snapshots -------------------------------------------------
-    def _snapshot_workers_if_due(self) -> int:
+    def _snapshot_workers_if_due(self, clock: SourceClock | None = None) -> int:
         if self._source is None:
             return 0
         now_monotonic = time.monotonic()
@@ -602,8 +670,26 @@ class Poller:
         observed_at = utc_now_iso()
         written = 0
         for worker in workers:
-            state = self._worker_state(worker, console_now)
             heartbeat = _dt(worker.get("heartbeat_at"))
+            clock_kwargs = {
+                "console_now": console_now,
+                "db_now": clock.db_now if clock is not None else None,
+                "db_utc_now": clock.db_utc_now if clock is not None else None,
+            }
+            state = classify_worker_state(
+                str(worker.get("status") or ""),
+                heartbeat,
+                stopped=worker.get("stopped_at") is not None,
+                **clock_kwargs,
+            )
+            age = worker_heartbeat_age_s(heartbeat, **clock_kwargs)
+            # Store the heartbeat in console-UTC so snapshot readers do not
+            # need the source clock to age it.
+            console_heartbeat = (
+                console_now - timedelta(seconds=max(0, int(age)))
+                if age is not None
+                else None
+            )
             self._repos.read_model.insert_worker_snapshot(
                 str(worker["worker_id"]),
                 state=state,
@@ -612,29 +698,15 @@ class Poller:
                 pid=_int(worker.get("pid")),
                 status=worker.get("status"),
                 heartbeat_at=(
-                    console_iso(heartbeat) if heartbeat is not None else None
+                    console_iso(console_heartbeat)
+                    if console_heartbeat is not None
+                    else None
                 ),
                 current_task_count=_int(worker.get("current_task_count")),
             )
             written += 1
         self._last_worker_snapshot = now_monotonic
         return written
-
-    @staticmethod
-    def _worker_state(worker: Mapping[str, Any], console_now: datetime) -> str:
-        status = str(worker.get("status") or "").upper()
-        if status == "STOPPED" or worker.get("stopped_at") is not None:
-            return "stopped"
-        if status == "DEAD":
-            return "dead"
-        age = heartbeat_age_s(_dt(worker.get("heartbeat_at")), console_now)
-        if age is None:
-            return "dead"
-        if age <= _ACTIVE_WORKER_AGE_S:
-            return "active"
-        if age <= _SILENT_WORKER_AGE_S:
-            return "silent"
-        return "dead"
 
     # --- backfill ---------------------------------------------------------
     def run_backfill(
@@ -676,6 +748,21 @@ class Poller:
                 if self._source_changed(generation):
                     stats["skipped"] = "source changed during backfill"
                     return stats
+                head = _int(
+                    self._repos.operations.get_state_json(
+                        STATE_BACKFILL_HEAD_ID, 0
+                    ),
+                    0,
+                )
+                if head > 0 and cursor >= head:
+                    # The cold-start tick already synced everything at/after
+                    # the original head; new rows are tailed in real time.
+                    self._repos.operations.set_state(STATE_BACKFILL_DONE, 1)
+                    self._repos.operations.set_state(
+                        STATE_BACKFILL_CURSOR_ID, cursor
+                    )
+                    stats["done"] = True
+                    break
                 rows = source.backfill_jobs_batch(cursor, 200)
                 if not rows:
                     self._repos.operations.set_state(STATE_BACKFILL_DONE, 1)
@@ -797,6 +884,7 @@ __all__ = [
     "Poller",
     "STATE_BACKFILL_CURSOR_ID",
     "STATE_BACKFILL_DONE",
+    "STATE_BACKFILL_HEAD_ID",
     "STATE_BACKFILL_STARTED_AT",
     "STATE_CONSECUTIVE_FAILURES",
     "STATE_JOB_ROW_ID",

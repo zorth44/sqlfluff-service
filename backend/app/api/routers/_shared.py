@@ -4,23 +4,28 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 
 from ...clock import (
+    SourceClock,
+    classify_worker_state,
     console_iso,
-    heartbeat_age_s,
     lease_remaining_s,
     parse_ts,
     source_iso,
     utc_now,
     utc_now_iso,
+    worker_heartbeat_age_s,
 )
+from ...constants import IN_PROGRESS_SCAN_LIMIT
 from ...domain.health_parser import KNOWN_ISSUE_CONFIGURATION_NOTE
 from ...errors import ErrorCode, OpsError
 from ...source.budget import SourceError
+from ...source.repo import file_name_from_path, worker_id_from_claim
 from ...store.models import read_model_tasks
 from ..deps import source_ops_error
 
@@ -152,6 +157,24 @@ def instance_history_payload(
 # ---------------------------------------------------------------------------
 # Workers
 # ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class WorkersFeed:
+    """Worker list plus the freshness of the source it was built from."""
+
+    items: list[dict[str, Any]]
+    tier: str
+    degraded: bool
+    db_now: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerDetailFeed:
+    worker: dict[str, Any]
+    tier: str
+    degraded: bool
+    db_now: datetime | None = None
+
+
 def _worker_task_rows(container: AppContainer, worker_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
     stmt = (
         sa.select(read_model_tasks)
@@ -166,53 +189,230 @@ def _worker_task_rows(container: AppContainer, worker_id: str, *, limit: int = 2
         return [dict(row._mapping) for row in conn.execute(stmt)]
 
 
+def _live_worker_rows(
+    container: AppContainer,
+) -> tuple[SourceClock, list[dict[str, Any]]] | None:
+    """Live ``worker_registry`` rows + clock, or ``None`` when T0 is unavailable."""
+    source = container.source_repo
+    if source is None:
+        return None
+    try:
+        clock = source.clock()
+        rows = source.workers()
+    except SourceError:
+        return None
+    return clock, rows
+
+
+def _live_in_progress(container: AppContainer) -> list[dict[str, Any]]:
+    source = container.source_repo
+    if source is None:
+        return []
+    try:
+        return source.in_progress_tasks(IN_PROGRESS_SCAN_LIMIT)
+    except SourceError:
+        return []
+
+
+def _tasks_by_worker(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, list[Mapping[str, Any]]]:
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        worker_id = worker_id_from_claim(row.get("claim_id"))
+        if not worker_id:
+            continue
+        grouped.setdefault(worker_id, []).append(row)
+    return grouped
+
+
+def _worker_task_payload(
+    row: Mapping[str, Any],
+    *,
+    clock: SourceClock | None,
+) -> dict[str, Any]:
+    """Task ref for a worker card.
+
+    Live rows carry source wall-clock ``lease_expires_at`` values, so the lease
+    countdown MUST be anchored to ``clock.db_now`` (never ``utc_now()``).  When
+    the source clock is unavailable the countdown is omitted rather than faked
+    from mismatched clock families.
+    """
+    claimed_at = parse_ts(row.get("claimed_at"))
+    lease_expires_at = parse_ts(row.get("lease_expires_at"))
+    worker_id = worker_id_from_claim(row.get("claim_id")) or row.get("worker_id")
+    file_name = row.get("file_name") or file_name_from_path(row.get("source_file_path"))
+    return {
+        "task_id": str(row.get("task_id") or ""),
+        "job_id": str(row.get("job_id") or ""),
+        "status": str(row.get("status") or "IN_PROGRESS"),
+        "file_name": file_name,
+        "worker_id": worker_id,
+        "claimed_at": source_iso(claimed_at) if claimed_at is not None else None,
+        "lease_remaining_s": (
+            lease_remaining_s(lease_expires_at, clock.db_now)
+            if clock is not None
+            else None
+        ),
+    }
+
+
 def worker_info_payload(
     container: AppContainer,
-    snapshot: Mapping[str, Any],
+    worker: Mapping[str, Any],
     *,
-    db_now: datetime | None = None,
+    clock: SourceClock | None = None,
+    tasks: Sequence[Mapping[str, Any]] | None = None,
+    live: bool = False,
 ) -> dict[str, Any]:
-    worker_id = str(snapshot.get("worker_id") or "")
-    heartbeat = parse_ts(snapshot.get("heartbeat_at"))
-    age = heartbeat_age_s(heartbeat, utc_now())
-    clock_now = db_now or utc_now()
-    tasks = [
-        {
-            "task_id": str(row.get("task_id") or ""),
-            "job_id": str(row.get("job_id") or ""),
-            "status": str(row.get("status") or "IN_PROGRESS"),
-            "file_name": row.get("file_name"),
-            "worker_id": row.get("worker_id"),
-            "claimed_at": row.get("claimed_at"),
-            "lease_remaining_s": lease_remaining_s(
-                parse_ts(row.get("lease_expires_at")), clock_now
-            ),
-        }
-        for row in _worker_task_rows(container, worker_id)
-    ]
+    """Build one worker DTO from a live registry row or a stored snapshot.
+
+    ``state`` and ``heartbeat_age_s`` are always recomputed from ``heartbeat_at``
+    (using the source clock when available) so a stale pre-computed snapshot
+    state can never contradict the reported age.
+    """
+    worker_id = str(worker.get("worker_id") or "")
+    heartbeat = parse_ts(worker.get("heartbeat_at"))
+    console_now = utc_now()
+    clock_kwargs: dict[str, datetime | None] = {
+        "console_now": console_now,
+        "db_now": clock.db_now if clock is not None else None,
+        "db_utc_now": clock.db_utc_now if clock is not None else None,
+    }
+    age = worker_heartbeat_age_s(heartbeat, **clock_kwargs)
+    state = classify_worker_state(
+        str(worker.get("status") or ""),
+        heartbeat,
+        stopped=worker.get("stopped_at") is not None,
+        **clock_kwargs,
+    )
+    if tasks is not None:
+        task_rows: Sequence[Mapping[str, Any]] = tasks
+    elif live:
+        task_rows = []
+    else:
+        task_rows = _worker_task_rows(container, worker_id)
+    task_clock = clock if live else None
+    payload_tasks = [_worker_task_payload(row, clock=task_clock) for row in task_rows]
     return {
         "worker_id": worker_id,
-        "hostname": str(snapshot.get("hostname") or ""),
-        "pid": int(snapshot.get("pid") or 0),
-        "status": str(snapshot.get("status") or ""),
-        "state": str(snapshot.get("state") or "dead"),
+        "hostname": str(worker.get("hostname") or ""),
+        "pid": int(worker.get("pid") or 0),
+        "status": str(worker.get("status") or ""),
+        "state": state,
         "heartbeat_age_s": max(0, int(age or 0)),
-        "current_task_count": int(snapshot.get("current_task_count") or 0),
-        "tasks": tasks,
+        "current_task_count": (
+            len(payload_tasks)
+            if live
+            else int(worker.get("current_task_count") or 0)
+        ),
+        "tasks": payload_tasks,
         "version": None,
     }
 
 
-def workers_payload(container: AppContainer) -> list[dict[str, Any]]:
+def workers_feed(container: AppContainer) -> WorkersFeed:
+    """Live T0 worker list, falling back to T1 snapshots when the source fails."""
+    live = _live_worker_rows(container)
+    if live is not None:
+        clock, rows = live
+        grouped = _tasks_by_worker(_live_in_progress(container))
+        return WorkersFeed(
+            items=[
+                worker_info_payload(
+                    container,
+                    row,
+                    clock=clock,
+                    tasks=grouped.get(str(row.get("worker_id") or ""), []),
+                    live=True,
+                )
+                for row in rows
+            ],
+            tier="T0",
+            degraded=False,
+            db_now=clock.db_now,
+        )
     snapshots = container.repos.read_model.latest_worker_snapshots()
-    return [worker_info_payload(container, snapshot) for snapshot in snapshots]
+    return WorkersFeed(
+        items=[worker_info_payload(container, snapshot) for snapshot in snapshots],
+        tier="T1",
+        degraded=True,
+        db_now=None,
+    )
+
+
+def workers_payload(container: AppContainer) -> list[dict[str, Any]]:
+    return workers_feed(container).items
+
+
+def worker_detail_feed(
+    container: AppContainer, worker_id: str
+) -> WorkerDetailFeed | None:
+    live = _live_worker_rows(container)
+    if live is not None:
+        clock, rows = live
+        row = next(
+            (item for item in rows if str(item.get("worker_id") or "") == worker_id),
+            None,
+        )
+        if row is None:
+            return None
+        live_tasks = [
+            task
+            for task in _live_in_progress(container)
+            if worker_id_from_claim(task.get("claim_id")) == worker_id
+        ]
+        return WorkerDetailFeed(
+            worker=worker_info_payload(
+                container, row, clock=clock, tasks=live_tasks, live=True
+            ),
+            tier="T0",
+            degraded=False,
+            db_now=clock.db_now,
+        )
+    snapshot = next(
+        (
+            row
+            for row in container.repos.read_model.latest_worker_snapshots()
+            if str(row.get("worker_id")) == worker_id
+        ),
+        None,
+    )
+    if snapshot is None:
+        return None
+    return WorkerDetailFeed(
+        worker=worker_info_payload(container, snapshot),
+        tier="T1",
+        degraded=True,
+        db_now=None,
+    )
 
 
 def worker_pulse(container: AppContainer) -> dict[str, int]:
     counts = {"active": 0, "silent": 0, "dead": 0, "stopped": 0}
-    for snapshot in container.repos.read_model.latest_worker_snapshots():
-        state = str(snapshot.get("state") or "dead")
-        counts[state] = counts.get(state, 0) + 1
+    live = _live_worker_rows(container)
+    console_now = utc_now()
+    if live is not None:
+        clock, rows = live
+        for worker in rows:
+            state = classify_worker_state(
+                str(worker.get("status") or ""),
+                parse_ts(worker.get("heartbeat_at")),
+                stopped=worker.get("stopped_at") is not None,
+                console_now=console_now,
+                db_now=clock.db_now,
+                db_utc_now=clock.db_utc_now,
+            )
+            counts[state] = counts.get(state, 0) + 1
+    else:
+        for snapshot in container.repos.read_model.latest_worker_snapshots():
+            state = classify_worker_state(
+                str(snapshot.get("status") or ""),
+                parse_ts(snapshot.get("heartbeat_at")),
+                stopped=str(snapshot.get("status") or "").upper() == "STOPPED",
+                console_now=console_now,
+            )
+            counts[state] = counts.get(state, 0) + 1
     return {
         "active": counts["active"],
         "silent": counts["silent"],
@@ -324,7 +524,11 @@ __all__ = [
     "latest_health_map",
     "queue_summary_degraded",
     "queue_summary_payload",
+    "worker_detail_feed",
     "worker_info_payload",
     "worker_pulse",
+    "workers_feed",
     "workers_payload",
+    "WorkerDetailFeed",
+    "WorkersFeed",
 ]

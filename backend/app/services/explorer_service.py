@@ -119,9 +119,10 @@ def _like(column: sa.ColumnElement[Any], text: str) -> sa.ColumnElement[bool]:
     return column.like(f"%{_escape_like(text)}%", escape="\\")
 
 
-def _window_start(days: int) -> str:
+def _window_start(days: int, reference_now: datetime | None = None) -> str:
     # Read-model timestamps are source wall times (no ``Z``).
-    return source_iso(utc_now().replace(microsecond=0) - timedelta(days=max(1, days)))
+    reference = reference_now or utc_now()
+    return source_iso(reference.replace(microsecond=0) - timedelta(days=max(1, days)))
 
 
 def _serialize_value(value: Any) -> Any:
@@ -408,6 +409,7 @@ class ExplorerService:
         min_violations: int = 0,
         only_blocking: bool = False,
         window_days: int = 7,
+        reference_now: datetime | None = None,
     ) -> tuple[Any, list[sa.ColumnElement[bool]]]:
         join = read_model_tasks.join(
             read_model_jobs, read_model_tasks.c.job_id == read_model_jobs.c.job_id
@@ -415,7 +417,9 @@ class ExplorerService:
         task = read_model_tasks
         job = read_model_jobs
         conditions: list[sa.ColumnElement[bool]] = [
-            job.c.src_created_at >= _window_start(window_days)
+            job.c.src_created_at >= _window_start(
+                window_days, reference_now=reference_now
+            )
         ]
         if status:
             conditions.append(task.c.status == status)
@@ -484,6 +488,7 @@ class ExplorerService:
         order: str = "desc",
         page: int = 1,
         page_size: int = 50,
+        reference_now: datetime | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         if sort not in _TASK_SORT_KEYS:
             raise OpsError(
@@ -502,6 +507,7 @@ class ExplorerService:
             min_violations=min_violations,
             only_blocking=only_blocking,
             window_days=window_days,
+            reference_now=reference_now,
         )
         sort_column = _TASK_SORTS[sort]
         order_clause = (
@@ -536,6 +542,7 @@ class ExplorerService:
             min_violations=int(filters.get("min_violations") or 0),
             only_blocking=bool(filters.get("only_blocking")),
             window_days=int(filters.get("window_days") or 7),
+            reference_now=filters.get("reference_now"),
         )
         stmt = (
             self._task_select(join)
@@ -563,9 +570,11 @@ class ExplorerService:
         dialect: str | None = None,
         boc_batch_number: str | None = None,
         window_days: int = 7,
+        reference_now: datetime | None = None,
     ) -> list[str]:
         conditions: list[sa.ColumnElement[bool]] = [
-            read_model_jobs.c.src_created_at >= _window_start(window_days)
+            read_model_jobs.c.src_created_at
+            >= _window_start(window_days, reference_now=reference_now)
         ]
         if product_name:
             conditions.append(read_model_jobs.c.product_name == product_name)
@@ -679,18 +688,24 @@ class ExplorerService:
         page: int = 1,
         page_size: int = 50,
         can_read_sql_text: bool = True,
+        reference_now: datetime | None = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         source = container.source_repo
         if source is None:
             raise OpsError(
                 ErrorCode.DEGRADED_READ_MODEL_ONLY, "数据源不可用，无法跨 Job 搜索违规"
             )
+        if reference_now is None:
+            from ..api.deps import db_now
+
+            reference_now = db_now(container)
         job_ids = self._recent_job_ids(
             product_name=product_name,
             user_id=user_id,
             dialect=dialect,
             boc_batch_number=boc_batch_number,
             window_days=window_days,
+            reference_now=reference_now,
         )
         if not job_ids:
             return [], 0, 0
@@ -756,6 +771,7 @@ class ExplorerService:
         page: int = 1,
         page_size: int = 50,
         can_read_sql_text: bool = True,
+        reference_now: datetime | None = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         return self._violations(
             container,
@@ -771,6 +787,7 @@ class ExplorerService:
             page=page,
             page_size=page_size,
             can_read_sql_text=can_read_sql_text,
+            reference_now=reference_now,
         )
 
     def export_violations_csv(
@@ -787,18 +804,24 @@ class ExplorerService:
         boc_batch_number: str | None = None,
         window_days: int = 7,
         can_read_sql_text: bool = True,
+        reference_now: datetime | None = None,
     ) -> Iterator[str]:
         source = container.source_repo
         if source is None:
             raise OpsError(
                 ErrorCode.DEGRADED_READ_MODEL_ONLY, "数据源不可用，无法跨 Job 搜索违规"
             )
+        if reference_now is None:
+            from ..api.deps import db_now
+
+            reference_now = db_now(container)
         job_ids = self._recent_job_ids(
             product_name=product_name,
             user_id=user_id,
             dialect=dialect,
             boc_batch_number=boc_batch_number,
             window_days=window_days,
+            reference_now=reference_now,
         )
         if not job_ids:
             return iter_csv_chunks(VIOLATION_CSV_COLUMNS, ())

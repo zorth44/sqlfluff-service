@@ -16,6 +16,7 @@ from ..deps import (
     parse_analytics_window,
     parse_window_days,
     require_perm,
+    source_clock,
     window_since_day,
 )
 
@@ -44,7 +45,9 @@ async def rule_gaps(
 ) -> dict[str, Any]:
     label, days = parse_window_days(window)
     return await rule_service.gaps(
-        container, window=label, since_day=window_since_day(days)
+        container,
+        window=label,
+        since_day=window_since_day(days, clock=source_clock(container)),
     )
 
 
@@ -60,7 +63,7 @@ async def rule_detail(
         container,
         rule_service.validate_rule_code(rule_code),
         window=label,
-        since_day=window_since_day(days),
+        since_day=window_since_day(days, clock=source_clock(container)),
     )
 
 
