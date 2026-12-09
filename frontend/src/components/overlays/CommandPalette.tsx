@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { Dialog } from '@/components/ui/Dialog';
 import { useToast } from '@/components/ui/Toast';
-import { NAV_GROUPS, type NavItem } from '@/components/shell/nav';
+import { NAV_GROUPS, filterNavGroups, type NavItem } from '@/components/shell/nav';
 import { useLivePause, useSearch } from '@/api/queries';
 import { useAuth } from '@/auth/AuthProvider';
 import { useTheme } from '@/lib/theme';
@@ -57,11 +57,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   }, [open]);
 
   const allowedGroups = useMemo(
-    () =>
-      NAV_GROUPS.map((group) => ({
-        ...group,
-        items: group.items.filter((item) => auth.hasPermission(item.permission)),
-      })).filter((group) => group.items.length > 0),
+    () => filterNavGroups(NAV_GROUPS, auth.hasPermission, auth.authMode),
     [auth],
   );
 

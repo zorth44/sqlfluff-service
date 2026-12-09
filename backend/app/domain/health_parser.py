@@ -19,7 +19,24 @@ from .enums import HealthStatus
 from .models import KnownIssue
 
 KNOWN_ISSUE_CONFIGURATION_NOTE = "服务使用 MYSQL_* 拆分配置时该检查可能误报"
+KNOWN_ISSUE_HEALED_MESSAGE = (
+    "已识别 MYSQL_* 拆分配置（数据库连接正常，已忽略上游 DATABASE_URL 误报）"
+)
 _KNOWN_ISSUE_MARKERS = ("DATABASE_URL", "Missing required configurations")
+_CHECK_NAMES: tuple[str, ...] = (
+    "database",
+    "workers",
+    "nfs",
+    "disk_space",
+    "system_resources",
+    "configuration",
+)
+_STATUS_RANK: dict[HealthStatus, int] = {
+    HealthStatus.HEALTHY: 0,
+    HealthStatus.WARNING: 1,
+    HealthStatus.UNHEALTHY: 2,
+    HealthStatus.UNREACHABLE: 3,
+}
 _HEALTH_STATUS_ALIASES: dict[str, HealthStatus] = {
     "ok": HealthStatus.HEALTHY,
     "pass": HealthStatus.HEALTHY,
@@ -146,6 +163,58 @@ def _known_issues(checks: Mapping[str, Any]) -> tuple[KnownIssue, ...]:
     return ()
 
 
+def _is_configuration_false_positive(checks: Mapping[str, Any]) -> bool:
+    """True for the sqlfluff-service split ``MYSQL_*`` configuration bug.
+
+    The service reports ``configuration: unhealthy`` (``Missing required
+    configurations: [DATABASE_URL]``) even though the database check is green,
+    because it validates the legacy monolithic DSN env var only.
+    """
+    configuration = _check_mapping(checks, "configuration")
+    if not configuration:
+        return False
+    if _map_status(configuration.get("status")) is not HealthStatus.UNHEALTHY:
+        return False
+    text = " ".join(
+        str(configuration.get(key) or "") for key in ("message", "error", "detail", "reason")
+    )
+    if not any(marker in text for marker in _KNOWN_ISSUE_MARKERS):
+        return False
+    database = _check_mapping(checks, "database")
+    return _map_status(database.get("status")) is HealthStatus.HEALTHY
+
+
+def _normalize_configuration(checks: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Return a healed copy of ``checks`` when the false positive is present."""
+    if not _is_configuration_false_positive(checks):
+        return dict(checks), False
+    normalized = dict(checks)
+    configuration = dict(_check_mapping(checks, "configuration"))
+    original_status = configuration.get("status")
+    configuration["original_status"] = (
+        str(original_status) if original_status is not None else "unhealthy"
+    )
+    configuration["status"] = HealthStatus.HEALTHY.value
+    configuration["message"] = KNOWN_ISSUE_HEALED_MESSAGE
+    normalized["configuration"] = configuration
+    return normalized, True
+
+
+def _overall_from_checks(checks: Mapping[str, Any]) -> HealthStatus:
+    """Worst status among the six real checks (missing/unmapped are ignored)."""
+    worst_rank = _STATUS_RANK[HealthStatus.HEALTHY]
+    for name in _CHECK_NAMES:
+        status = _map_status(_check_mapping(checks, name).get("status"))
+        if status is None:
+            continue
+        worst_rank = max(worst_rank, _STATUS_RANK[status])
+    for status, rank in _STATUS_RANK.items():
+        if rank == worst_rank:
+            # ``unreachable`` is a check-level failure for the overall badge.
+            return HealthStatus.UNHEALTHY if status is HealthStatus.UNREACHABLE else status
+    return HealthStatus.HEALTHY
+
+
 def parse_health_response(
     http_status: int,
     body: Any,
@@ -184,6 +253,7 @@ def parse_health_response(
     raw_payload = dict(payload)
     checks = raw_payload.get("checks")
     checks = dict(checks) if isinstance(checks, Mapping) else {}
+    checks, healed = _normalize_configuration(checks)
 
     overall = _map_status(raw_payload.get("status"))
     error: str | None = None
@@ -192,6 +262,11 @@ def parse_health_response(
         error = "health payload is missing a valid status field"
     if raw_payload.get("error"):
         error = str(raw_payload["error"])
+    if healed:
+        # Recompute from the normalized checks: the sole upstream complaint was
+        # the DATABASE_URL false positive, so a 503 must not render unhealthy.
+        overall = _overall_from_checks(checks)
+        error = None
 
     workers = _extract_workers(raw_payload, checks)
     known_issues = _known_issues(checks)
@@ -225,6 +300,7 @@ def parse_health_response(
 
 __all__ = [
     "KNOWN_ISSUE_CONFIGURATION_NOTE",
+    "KNOWN_ISSUE_HEALED_MESSAGE",
     "ParsedHealth",
     "ParsedWorker",
     "parse_health_response",

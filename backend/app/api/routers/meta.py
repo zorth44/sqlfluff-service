@@ -46,6 +46,9 @@ async def meta(container: AppContainer = Depends(get_container)) -> dict[str, An
         "mutations_enabled": settings.mutations_enabled,
         "playground_enabled": settings.playground_enabled,
         "insecure_mode": settings.auth_mode.value == "none",
+        "source_configured": container.source_repo is not None,
+        "source_available": bool(container.source_available),
+        "source_error": container.source_error,
         "ui": {
             "wall_route": "/wall",
             "poll_tiers": {"T0": 10, "T1": 30, "T2": 300},

@@ -31,12 +31,15 @@ from ..domain.enums import AuthMode, Permission
 from ..errors import ErrorCode, OpsError
 from ..services.audit_service import AuditActor, AuditService
 from ..services.auth_service import AuthIdentity, AuthService
+from ..services.datasource_service import DatasourceService
 from ..services.demo_service import DemoService
+from ..services.explorer_service import ExplorerService
 from ..services.health_poller import HealthPoller
 from ..services.integrity_service import IntegrityService
 from ..services.poller import STATE_LAST_POLL_AT, Poller
 from ..services.retention_service import RetentionService
 from ..services.rollup_service import RollupService
+from ..services.service_hub_service import ServiceHubService
 from ..source.budget import (
     CircuitOpenError,
     SourceBudgetExceededError,
@@ -79,6 +82,11 @@ class AppContainer:
     integrity_service: IntegrityService
     retention_service: RetentionService
     demo_service: DemoService
+    datasource_service: DatasourceService
+    explorer_service: ExplorerService
+    service_hub_service: ServiceHubService
+    source_datasource_id: int | None = None
+    source_fingerprint: str | None = None
     degraded_state: DegradedState = field(default_factory=DegradedState)
     playground_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     startup: dict[str, Any] = field(default_factory=dict)

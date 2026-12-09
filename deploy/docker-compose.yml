@@ -26,10 +26,9 @@ services:
         PIP_NO_INDEX: ${PIP_NO_INDEX:-0}
         WHEELHOUSE: ${WHEELHOUSE:-deploy/offline/wheelhouse}
 
-    # Bind to loopback by default: expose only through nginx / an ingress.
-    # Set OPS_BIND_ADDR=0.0.0.0 only when a firewall protects the port.
+    # 默认绑定 0.0.0.0 方便离线内网直连；如仅由本机 nginx 反代，可设 OPS_BIND_ADDR=127.0.0.1。
     ports:
-      - "${OPS_BIND_ADDR:-127.0.0.1}:${OPS_PORT:-8080}:8080"
+      - "${OPS_BIND_ADDR:-0.0.0.0}:${OPS_PORT:-8080}:8080"
 
     # Compose v2.24+ long syntax; absence of deploy/.env is not an error.
     env_file:

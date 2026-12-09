@@ -1,4 +1,4 @@
-"""SQLAlchemy Core mirror of ``store/ddl.sql`` (23 tables, exact column names).
+"""SQLAlchemy Core mirror of ``store/ddl.sql`` (28 tables, exact column names).
 
 ``ddl.sql`` is the source of truth; this module is kept byte-for-byte in sync
 by the ``test_store_schema_matches_ddl`` contract test.  The console database
@@ -95,6 +95,27 @@ targets = sa.Table(
         sa.ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     ),
+    sqlite_autoincrement=True,
+)
+
+datasources = sa.Table(
+    "datasources",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True, nullable=False),
+    sa.Column("name", sa.Text, nullable=False, unique=True),
+    sa.Column("db_type", sa.Text, nullable=False, server_default=sa.text("'mysql'")),
+    sa.Column("host", sa.Text, nullable=True),
+    sa.Column("port", sa.Integer, nullable=True, server_default=sa.text("3306")),
+    sa.Column("username", sa.Text, nullable=True),
+    sa.Column("password", sa.Text, nullable=True),
+    sa.Column("database_name", sa.Text, nullable=True),
+    sa.Column("raw_url", sa.Text, nullable=True),
+    sa.Column("is_active", sa.Integer, nullable=False, server_default=sa.text("0")),
+    sa.Column("last_status", sa.Text, nullable=True),
+    sa.Column("last_error", sa.Text, nullable=True),
+    sa.Column("last_tested_at", sa.Text, nullable=True),
+    sa.Column("created_at", sa.Text, nullable=False),
+    sa.Column("updated_at", sa.Text, nullable=False),
     sqlite_autoincrement=True,
 )
 
@@ -497,6 +518,87 @@ integrity_runs = sa.Table(
 )
 
 # ---------------------------------------------------------------------------
+# Explorer / read-only SQL console
+# ---------------------------------------------------------------------------
+
+saved_queries = sa.Table(
+    "saved_queries",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True, nullable=False),
+    sa.Column("name", sa.Text, nullable=False, unique=True),
+    sa.Column("description", sa.Text, nullable=False, server_default=sa.text("''")),
+    sa.Column("sql_text", sa.Text, nullable=False),
+    sa.Column("category", sa.Text, nullable=False, server_default=sa.text("'自定义'")),
+    sa.Column("created_at", sa.Text, nullable=False),
+    sa.Column("updated_at", sa.Text, nullable=False),
+    sqlite_autoincrement=True,
+)
+
+query_history = sa.Table(
+    "query_history",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True, nullable=False),
+    sa.Column("sql_text", sa.Text, nullable=False),
+    sa.Column("dialect", sa.Text, nullable=True),
+    sa.Column("row_count", sa.Integer, nullable=False, server_default=sa.text("0")),
+    sa.Column("duration_ms", sa.Integer, nullable=False, server_default=sa.text("0")),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("error", sa.Text, nullable=True),
+    sa.Column("created_at", sa.Text, nullable=False),
+    sa.CheckConstraint("status IN ('success','error','blocked')"),
+    sqlite_autoincrement=True,
+)
+
+# ---------------------------------------------------------------------------
+# Multi-service monitoring hub
+# ---------------------------------------------------------------------------
+
+monitored_services = sa.Table(
+    "monitored_services",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True, nullable=False),
+    sa.Column("name", sa.Text, nullable=False, unique=True),
+    sa.Column("plugin_type", sa.Text, nullable=False),
+    sa.Column("description", sa.Text, nullable=False, server_default=sa.text("''")),
+    sa.Column(
+        "group_name", sa.Text, nullable=False, server_default=sa.text("'默认分组'")
+    ),
+    sa.Column("config_json", sa.Text, nullable=False),
+    sa.Column("enabled", sa.Integer, nullable=False, server_default=sa.text("1")),
+    sa.Column(
+        "poll_interval_s", sa.Integer, nullable=False, server_default=sa.text("60")
+    ),
+    sa.Column("last_status", sa.Text, nullable=True),
+    sa.Column("last_latency_ms", sa.Integer, nullable=True),
+    sa.Column("last_summary", sa.Text, nullable=True),
+    sa.Column("last_metrics_json", sa.Text, nullable=True),
+    sa.Column("last_error", sa.Text, nullable=True),
+    sa.Column("last_probed_at", sa.Text, nullable=True),
+    sa.Column("created_at", sa.Text, nullable=False),
+    sa.Column("updated_at", sa.Text, nullable=False),
+    sqlite_autoincrement=True,
+)
+
+service_probe_snapshots = sa.Table(
+    "service_probe_snapshots",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True, autoincrement=True, nullable=False),
+    sa.Column(
+        "service_id",
+        sa.Integer,
+        sa.ForeignKey("monitored_services.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    sa.Column("probed_at", sa.Text, nullable=False),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("latency_ms", sa.Integer, nullable=True),
+    sa.Column("summary", sa.Text, nullable=True),
+    sa.Column("metrics_json", sa.Text, nullable=True),
+    sa.Column("error", sa.Text, nullable=True),
+    sqlite_autoincrement=True,
+)
+
+# ---------------------------------------------------------------------------
 # Indexes (names are referenced verbatim in integrity note strings)
 # ---------------------------------------------------------------------------
 
@@ -505,6 +607,7 @@ sa.Index("idx_sessions_expires", sessions.c.expires_at)
 sa.Index(
     "idx_login_lookup", login_attempts.c.username, login_attempts.c.ip, login_attempts.c.created_at
 )
+sa.Index("idx_datasources_active", datasources.c.is_active)
 sa.Index(
     "idx_health_target_time", health_snapshots.c.target_id, health_snapshots.c.checked_at.desc()
 )
@@ -592,8 +695,18 @@ sa.Index("idx_audit_target", audit_log.c.target_type, audit_log.c.created_at.des
 sa.Index("idx_slow_time", slow_query_log.c.created_at.desc())
 sa.Index("idx_upstream_time", upstream_call_log.c.created_at.desc())
 
+sa.Index("idx_query_history_created", query_history.c.created_at.desc())
+sa.Index("idx_query_history_status", query_history.c.status, query_history.c.created_at.desc())
+sa.Index("idx_monitored_services_enabled", monitored_services.c.enabled)
+sa.Index(
+    "idx_service_probes_service_time",
+    service_probe_snapshots.c.service_id,
+    service_probe_snapshots.c.probed_at.desc(),
+)
+sa.Index("idx_service_probes_time", service_probe_snapshots.c.probed_at.desc())
+
 TABLE_NAMES: tuple[str, ...] = tuple(metadata.tables.keys())
-EXPECTED_TABLE_COUNT = 23
+EXPECTED_TABLE_COUNT = 28
 
 
 def row_to_dict(row: Any) -> dict[str, Any]:
@@ -614,18 +727,23 @@ __all__ = [
     "agg_sla_daily",
     "alert_thresholds",
     "audit_log",
+    "datasources",
     "health_snapshots",
     "integrity_runs",
     "login_attempts",
     "metadata",
+    "monitored_services",
     "mutation_operations",
+    "query_history",
     "read_model_job_rules",
     "read_model_jobs",
     "read_model_tasks",
     "row_to_dict",
     "rows_to_dicts",
+    "saved_queries",
     "saved_views",
     "schema_meta",
+    "service_probe_snapshots",
     "sessions",
     "slow_query_log",
     "sync_state",

@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertTriangle, CloudOff, Menu, Search } from 'lucide-react';
-import { useLivePause, usePulseOverview } from '@/api/queries';
+import { useLivePause, useMeta, usePulseOverview } from '@/api/queries';
 import { useAuth } from '@/auth/AuthProvider';
 import { zh } from '@/i18n/zh-CN';
 import { cn } from '@/lib/cn';
@@ -59,14 +59,24 @@ export function StatusRibbon({ onOpenPalette, onOpenNav }: StatusRibbonProps) {
   const navigate = useNavigate();
   const auth = useAuth();
   const { paused, togglePaused } = useLivePause();
+  const metaQuery = useMeta();
   const { data, isLoading, isError } = usePulseOverview();
 
+  const notConfigured = (metaQuery.data ?? auth.meta)?.source_configured === false;
   const queue = data?.queue;
   const workers = data?.workers;
   const instances = data?.instances ?? [];
-  const alerts = data?.alerts ?? [];
+  // A fresh container has no source yet: keep the ribbon calm and let the
+  // onboarding bar own that message instead of flagging “数据源不可用”.
+  const alerts = useMemo(
+    () =>
+      (data?.alerts ?? []).filter(
+        (alert) => !(notConfigured && alert.id === 'source_degraded'),
+      ),
+    [data?.alerts, notConfigured],
+  );
   const worstAlert = useMemo(() => pickWorstAlert(alerts), [alerts]);
-  const offline = isError;
+  const offline = isError && !notConfigured;
   const isMac =
     typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || '');
   const paletteShortcut = isMac ? '⌘K' : 'Ctrl K';
@@ -212,7 +222,7 @@ export function StatusRibbon({ onOpenPalette, onOpenNav }: StatusRibbonProps) {
           </span>
         )}
 
-        {data?.degraded && !offline && (
+        {data?.degraded && !offline && !notConfigured && (
           <span className="hidden shrink-0 items-center gap-1.5 px-2 text-[10px] text-warn-ink 2xl:flex">
             <AlertTriangle size={11} strokeWidth={1.9} />
             {zh.ribbon.degraded}

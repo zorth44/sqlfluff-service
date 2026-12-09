@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FileSpreadsheet,
   FileText,
+  RotateCcw,
 } from 'lucide-react';
 import {
   downloadJobCsv,
@@ -15,10 +16,14 @@ import {
   useJobStatistics,
   useJobTasks,
   useJobViolations,
+  useRetryFailures,
+  useRetryPreflight,
 } from '@/api/queries';
 import { newOperationId } from '@/api/client';
 import {
   TASK_STATUSES,
+  type RetryPreflightResponse,
+  type RetryResult,
   type SeverityCounts,
   type TaskStatus,
   type TimelinePhaseName,
@@ -37,6 +42,7 @@ import { RuleHeatmap, type RuleHeatmapRule } from '@/components/domain/RuleHeatm
 import { InspectorDrawer } from '@/components/overlays/InspectorDrawer';
 import {
   ConfirmActionDialog,
+  type ConfirmResultTable,
   type ConfirmStateRow,
 } from '@/components/overlays/ConfirmActionDialog';
 import { FreshnessBadge } from '@/components/shell/FreshnessBadge';
@@ -66,6 +72,11 @@ const FAILURE_TONE: Record<string, BadgeTone> = {
 
 function failureLabel(code: string | null | undefined): string {
   return zh.failureClass[(code ?? 'UNKNOWN') as keyof typeof zh.failureClass] ?? zh.failureClass.UNKNOWN;
+}
+
+function retryWarningText(warning: string): string {
+  const known = zh.failures.retryWarnings[warning as keyof typeof zh.failures.retryWarnings];
+  return known ?? warning;
 }
 
 function stuckLabel(kind: string): string {
@@ -118,11 +129,14 @@ export function JobDetailDrawer({ jobId, onClose }: JobDetailDrawerProps) {
   const auth = useAuth();
   const { toast } = useToast();
   const canCancel = auth.hasPermission('mutate.job');
+  const canRetryTasks = auth.hasPermission('mutate.task');
   const mutationsEnabled = auth.meta?.mutations_enabled !== false;
   const canReadSql = auth.hasPermission('read.sql_text');
 
   const jobQuery = useJob(jobId);
   const statsQuery = useJobStatistics(jobId);
+  const preflightMutation = useRetryPreflight();
+  const retryMutation = useRetryFailures();
 
   const [includeAppealed, setIncludeAppealed] = useState(true);
   const [taskStatus, setTaskStatus] = useState<'' | TaskStatus>('');
@@ -132,8 +146,21 @@ export function JobDetailDrawer({ jobId, onClose }: JobDetailDrawerProps) {
   const [cancelOperationId, setCancelOperationId] = useState<string | null>(null);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'csv' | 'html' | null>(null);
+  const [retryAllRequested, setRetryAllRequested] = useState(false);
+  const [retryPreflight, setRetryPreflight] = useState<RetryPreflightResponse | null>(null);
+  const [retryDialogOpen, setRetryDialogOpen] = useState(false);
+  const [retryOperationId, setRetryOperationId] = useState<string | null>(null);
+  const [retryResult, setRetryResult] = useState<RetryResult | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
 
   const cancelMutation = useCancelJob();
+
+  // Fetched on demand: one page of FAILURE tasks for the “retry all” workflow.
+  const failureTasksQuery = useJobTasks(
+    jobId,
+    { status: ['FAILURE'], page_size: 100 },
+    { enabled: retryAllRequested, staleTime: 0 },
+  );
 
   const violationsQuery = useJobViolations(
     jobId,
@@ -161,12 +188,83 @@ export function JobDetailDrawer({ jobId, onClose }: JobDetailDrawerProps) {
     setCancelOpen(false);
     setCancelError(null);
     cancelMutation.reset();
+    setRetryAllRequested(false);
+    setRetryPreflight(null);
+    setRetryDialogOpen(false);
+    setRetryResult(null);
+    setRetryError(null);
+    preflightMutation.reset();
+    retryMutation.reset();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId]);
 
   useEffect(() => {
     setCursorStack([undefined]);
   }, [jobId, taskStatus]);
+
+  // “重试全部失败任务”: fetch FAILURE tasks, preflight, then confirm.
+  useEffect(() => {
+    if (!retryAllRequested) return;
+    if (failureTasksQuery.isFetching) return;
+    if (failureTasksQuery.isError) {
+      setRetryAllRequested(false);
+      toast({
+        variant: 'error',
+        title: '读取失败任务失败',
+        description: describeError(failureTasksQuery.error),
+      });
+      return;
+    }
+    const data = failureTasksQuery.data;
+    if (!data) return;
+    setRetryAllRequested(false);
+
+    const ids = [...new Set(data.items.map((task) => task.task_id))].slice(0, 100);
+    if (ids.length === 0) {
+      toast({
+        variant: 'info',
+        title: '没有失败任务',
+        description: '失败任务可能已被重试或清理，Job 计数已刷新。',
+      });
+      void jobQuery.refetch();
+      return;
+    }
+    if (data.has_next) {
+      toast({
+        variant: 'info',
+        title: '仅重试前 100 个失败任务',
+        description: '失败任务超过单批上限（100）；其余任务可在失败分诊页分批重试。',
+      });
+    }
+
+    setRetryPreflight(null);
+    setRetryResult(null);
+    setRetryError(null);
+    setRetryDialogOpen(false);
+    setRetryOperationId(newOperationId());
+    preflightMutation.mutate(
+      { task_ids: ids },
+      {
+        onSuccess: (response) => {
+          setRetryPreflight(response);
+          setRetryDialogOpen(true);
+        },
+        onError: (error) =>
+          toast({
+            variant: 'error',
+            title: '重试预检失败',
+            description: describeError(error),
+          }),
+      },
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    retryAllRequested,
+    failureTasksQuery.isFetching,
+    failureTasksQuery.isError,
+    failureTasksQuery.data,
+    failureTasksQuery.error,
+  ]);
 
   const aggregated = useMemo(
     () => (violationsQuery.data ? severityFromViolations(violationsQuery.data.items) : null),
@@ -354,6 +452,134 @@ export function JobDetailDrawer({ jobId, onClose }: JobDetailDrawerProps) {
       },
     );
   };
+
+  const startRetryAll = () => {
+    if (!mutationsEnabled) {
+      toast({
+        variant: 'warning',
+        title: '写操作已禁用',
+        description: 'OPS_MUTATIONS_ENABLED=false（MUTATIONS_DISABLED）。',
+      });
+      return;
+    }
+    if (!canRetryTasks) {
+      toast({
+        variant: 'warning',
+        title: '权限不足',
+        description: '批量重试需要 mutate.task 权限。',
+      });
+      return;
+    }
+    setRetryError(null);
+    setRetryAllRequested(true);
+  };
+
+  const handleRetryAll = () => {
+    if (!retryPreflight) return;
+    const ids = retryPreflight.eligible.map((item) => item.task_id);
+    if (ids.length === 0) {
+      setRetryError('预检结果中没有可重试任务。');
+      return;
+    }
+    if (!retryOperationId) {
+      setRetryError('缺少 operation_id，请关闭后重试。');
+      return;
+    }
+    setRetryError(null);
+    retryMutation.mutate(
+      { task_ids: ids, operation_id: retryOperationId, confirm: true },
+      {
+        onSuccess: (result) => {
+          setRetryResult(result);
+          const submittedCount = result.submitted.length;
+          const failedCount = result.failed_submissions.length;
+          toast({
+            variant:
+              failedCount === 0 ? 'success' : submittedCount === 0 ? 'error' : 'warning',
+            title:
+              failedCount === 0
+                ? `已提交 ${formatInteger(submittedCount)} 项重试`
+                : submittedCount === 0
+                  ? '重试提交失败'
+                  : `部分任务已提交（${formatInteger(submittedCount)} 项）`,
+            description: [
+              `${formatInteger(failedCount)} 项提交失败`,
+              `耗时 ${formatDurationMs(result.duration_ms)}`,
+              result.audit_id !== null ? `audit #${result.audit_id}` : null,
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            action:
+              result.audit_id !== null
+                ? { label: '查看审计记录', href: `/trust/audit?focus=${result.audit_id}` }
+                : undefined,
+          });
+          void jobQuery.refetch();
+        },
+        onError: (error) => setRetryError(describeError(error)),
+      },
+    );
+  };
+
+  const retryLiveState: ConfirmStateRow[] = retryPreflight
+    ? [
+        { label: '请求任务', value: formatInteger(retryPreflight.requested), mono: true },
+        { label: '可重试', value: formatInteger(retryPreflight.eligible.length), mono: true },
+        {
+          label: '不可重试',
+          value: formatInteger(retryPreflight.ineligible.length),
+          mono: true,
+          tone: retryPreflight.ineligible.length > 0 ? 'warn' : 'default',
+        },
+        ...Object.entries(retryPreflight.by_class).map(([code, count]) => ({
+          label: `类别 · ${code}`,
+          value: formatInteger(count),
+          mono: true,
+        })),
+      ]
+    : [];
+
+  const retryConsequences = useMemo(() => {
+    const warnings =
+      retryPreflight && retryPreflight.warnings.length > 0
+        ? retryPreflight.warnings.map((warning) => retryWarningText(String(warning)))
+        : [
+            '重试将删除这些任务的既有违规记录',
+            '所属 Job 状态将回到 PROCESSING',
+            '已取消任务将重新执行',
+          ];
+    return [...warnings, '提交后不可撤销，并写入审计日志。'];
+  }, [retryPreflight]);
+
+  const retryResultTable: ConfirmResultTable | null = retryResult
+    ? {
+        columns: [
+          { key: 'task', label: zh.overlay.confirmAction.task },
+          { key: 'result', label: zh.overlay.confirmAction.result },
+          { key: 'reason', label: zh.overlay.confirmAction.reason },
+        ],
+        rows: [
+          ...retryResult.submitted.map((taskId) => ({
+            task: <span className="mono text-[10px]">{taskId}</span>,
+            result: (
+              <Badge tone="ok" size="sm">
+                {zh.failures.submitted}
+              </Badge>
+            ),
+            reason: '—',
+          })),
+          ...retryResult.failed_submissions.map((failure) => ({
+            task: <span className="mono text-[10px]">{failure.task_id}</span>,
+            result: (
+              <Badge tone="danger" size="sm">
+                {zh.failures.failedSubmissions}
+              </Badge>
+            ),
+            reason: failure.reason,
+          })),
+        ],
+      }
+    : null;
 
   const cancelLiveState: ConfirmStateRow[] = job
     ? [
@@ -559,7 +785,31 @@ export function JobDetailDrawer({ jobId, onClose }: JobDetailDrawerProps) {
               <JobTimeline phases={detail.timeline} onPhaseClick={onPhaseClick} />
             </DrawerSection>
 
-            <DrawerSection eyebrow="PROGRESS" title="进度与 ETA">
+            <DrawerSection
+              eyebrow="PROGRESS"
+              title="进度与 ETA"
+              actions={
+                (taskCounts?.failure ?? 0) > 0 ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={retryAllRequested || preflightMutation.isPending}
+                    disabled={!canRetryTasks || !mutationsEnabled}
+                    title={
+                      !mutationsEnabled
+                        ? '写操作已被运维开关禁用'
+                        : !canRetryTasks
+                          ? '需要 mutate.task 权限'
+                          : '预检后批量重试本 Job 的全部失败任务'
+                    }
+                    leadingIcon={<RotateCcw size={11} strokeWidth={1.9} />}
+                    onClick={startRetryAll}
+                  >
+                    重试全部失败任务 · {formatInteger(taskCounts?.failure)}
+                  </Button>
+                ) : null
+              }
+            >
               <div className="flex items-end justify-between gap-3">
                 <div>
                   <div className="tnum text-[24px] font-medium leading-none tracking-[-0.02em] text-ink">
@@ -900,6 +1150,118 @@ export function JobDetailDrawer({ jobId, onClose }: JobDetailDrawerProps) {
         operationId={cancelOperationId}
         onConfirm={handleCancel}
       />
+
+      <ConfirmActionDialog
+        open={retryDialogOpen && retryPreflight !== null}
+        onOpenChange={(open) => {
+          setRetryDialogOpen(open);
+          if (!open) {
+            setRetryError(null);
+            if (retryResult) {
+              setRetryPreflight(null);
+              setRetryResult(null);
+            }
+          }
+        }}
+        title={`重试 ${formatInteger(retryPreflight?.requested ?? 0)} 个失败任务？`}
+        description="预检已完成；仅 eligible 任务会被提交，ineligible 会被跳过并逐项列出原因。"
+        liveState={retryLiveState}
+        consequences={retryConsequences}
+        confirmLabel={`提交 ${formatInteger(retryPreflight?.eligible.length ?? 0)} 项重试`}
+        typedConfirmation={
+          retryPreflight && retryPreflight.requested > 10
+            ? `RETRY ${retryPreflight.requested}`
+            : null
+        }
+        isPending={retryMutation.isPending}
+        error={
+          retryError ??
+          (retryMutation.error ? describeError(retryMutation.error) : undefined)
+        }
+        result={retryResultTable}
+        operationId={retryOperationId}
+        onConfirm={handleRetryAll}
+      >
+        {!retryResult && retryPreflight && (
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-[4px] border border-[color-mix(in_srgb,var(--ok)_30%,transparent)] bg-ok-soft px-3 py-2">
+              <div className="eyebrow text-ok-ink">可重试 · ELIGIBLE</div>
+              <div className="tnum mt-1 text-[20px] font-medium leading-none text-ok-ink">
+                {formatInteger(retryPreflight.eligible.length)}
+              </div>
+              <div className="mt-0.5 text-[9.5px] text-faint">将提交至 /failures/retry</div>
+            </div>
+            <div
+              className={cn(
+                'rounded-[4px] border px-3 py-2',
+                retryPreflight.ineligible.length > 0
+                  ? 'border-[color-mix(in_srgb,var(--warn)_32%,transparent)] bg-warn-soft'
+                  : 'border-line bg-panel2',
+              )}
+            >
+              <div
+                className={cn(
+                  'eyebrow',
+                  retryPreflight.ineligible.length > 0 && 'text-warn-ink',
+                )}
+              >
+                不可重试 · INELIGIBLE
+              </div>
+              <div
+                className={cn(
+                  'tnum mt-1 text-[20px] font-medium leading-none',
+                  retryPreflight.ineligible.length > 0 ? 'text-warn-ink' : 'text-muted',
+                )}
+              >
+                {formatInteger(retryPreflight.ineligible.length)}
+              </div>
+              <div className="mt-0.5 text-[9.5px] text-faint">被跳过；原因见下方</div>
+            </div>
+          </div>
+        )}
+
+        {!retryResult && retryPreflight && retryPreflight.eligible.length === 0 && (
+          <div className="rounded-[4px] border border-[color-mix(in_srgb,var(--warn)_32%,transparent)] bg-warn-soft px-3 py-2 text-[11px] leading-relaxed text-warn-ink">
+            预检没有可重试任务；请关闭窗口并刷新 Job 状态。
+          </div>
+        )}
+
+        {!retryResult && retryPreflight && retryPreflight.ineligible.length > 0 && (
+          <section>
+            <div className="eyebrow mb-1.5">不可重试明细 · INELIGIBLE</div>
+            <div className="panel-inset max-h-40 overflow-auto">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">任务</th>
+                    <th scope="col">原因</th>
+                    <th scope="col">当前状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {retryPreflight.ineligible.slice(0, 10).map((item) => (
+                    <tr key={item.task_id}>
+                      <td
+                        className="mono max-w-[170px] truncate text-[9.5px]"
+                        title={item.task_id}
+                      >
+                        {item.task_id}
+                      </td>
+                      <td className="text-[10px]">{item.reason}</td>
+                      <td className="mono text-[9.5px]">{item.current_status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {retryPreflight.ineligible.length > 10 && (
+              <p className="mt-1 text-[9.5px] text-faint">
+                另有 {formatInteger(retryPreflight.ineligible.length - 10)} 项未显示。
+              </p>
+            )}
+          </section>
+        )}
+      </ConfirmActionDialog>
     </>
   );
 }

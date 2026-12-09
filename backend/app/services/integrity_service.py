@@ -123,5 +123,10 @@ class IntegrityService:
         self._cache = None
         self._cache_at = None
 
+    def set_source(self, source: SourceRepo | None) -> None:
+        """Swap the source used by integrity/clock checks after a hot reload."""
+        self._source = source
+        self.invalidate()
+
 
 __all__ = ["CACHE_TTL_SECONDS", "IntegrityService"]

@@ -45,6 +45,7 @@ from ..store.models import metadata as console_metadata
 from ..store.models import users as console_users
 from ..store.models import worker_attribution as console_worker_attribution
 from ..store.repos.audit import AuditRepo
+from ..store.repos.services_hub import ServicesHubRepo
 from ..store.repos.targets import TargetsRepo
 from . import fixtures
 
@@ -1048,6 +1049,204 @@ def ensure_demo_targets(console_engine: Engine) -> list[dict[str, Any]]:
     return _ensure_targets(console_engine)
 
 
+# ---------------------------------------------------------------------------
+# Demo monitored services (multi-service hub showcase)
+# ---------------------------------------------------------------------------
+SERVICE_SNAPSHOT_POINTS = 289  # 24 h at a 5-minute cadence
+SERVICE_SNAPSHOT_INTERVAL_S = 300
+
+DEMO_SERVICES: tuple[dict[str, Any], ...] = (
+    {
+        "name": "SQL核验核心服务",
+        "plugin_type": "sqlfluff",
+        "description": "SQL 核验主服务，负责 Job 展开、任务调度与规则核验。",
+        "group_name": "核心平台",
+        "poll_interval_s": 3600,
+        "config": {
+            "base_url": "http://sqlfluff-service:8000",
+            "timeout_s": 5.0,
+            "tls_verify": False,
+        },
+    },
+    {
+        "name": "内部统一配置中心",
+        "plugin_type": "http_generic",
+        "description": "统一配置下发与灰度开关服务（内部 HTTP 微服务）。",
+        "group_name": "基础服务",
+        "poll_interval_s": 3600,
+        "config": {
+            "base_url": "http://config-center:8080",
+            "health_path": "/health",
+            "method": "GET",
+            "expected_status": 200,
+            "timeout_s": 3.0,
+            "tls_verify": False,
+        },
+    },
+    {
+        "name": "业务只读MySQL主库",
+        "plugin_type": "mysql_probe",
+        "description": "业务只读账号监控主库连接数、慢查询与只读状态。",
+        "group_name": "基础服务",
+        "poll_interval_s": 3600,
+        "config": {
+            "host": "mysql.intra",
+            "port": 3306,
+            "username": "ops_ro",
+            "password": "demo-readonly-pass",
+            "database": "sqlfluff",
+            "timeout_s": 5.0,
+        },
+    },
+)
+
+_SERVICE_STATUS_SUMMARY: dict[str, dict[str, str]] = {
+    "sqlfluff": {
+        "healthy": "健康检查通过（6/6 项正常）",
+        "warning": "Worker 检查告警",
+        "unhealthy": "数据库连接失败",
+        "unreachable": "健康检查超时",
+    },
+    "http_generic": {
+        "healthy": "健康 · HTTP 200",
+        "warning": "响应变慢，延迟偏高",
+        "unhealthy": "HTTP 500（期望 200）",
+        "unreachable": "服务不可达",
+    },
+    "mysql_probe": {
+        "healthy": "MySQL 8.0.36 · 只读",
+        "warning": "部分状态指标不可用",
+        "unhealthy": "MySQL 连接失败",
+        "unreachable": "MySQL 连接超时",
+    },
+}
+
+
+def _demo_status(plugin_type: str, roll: float) -> str:
+    if plugin_type == "sqlfluff":
+        return (
+            "healthy"
+            if roll < 0.90
+            else "warning"
+            if roll < 0.96
+            else "unhealthy"
+            if roll < 0.99
+            else "unreachable"
+        )
+    if plugin_type == "mysql_probe":
+        return (
+            "healthy"
+            if roll < 0.97
+            else "warning"
+            if roll < 0.99
+            else "unreachable"
+        )
+    return "healthy" if roll < 0.98 else "warning" if roll < 0.995 else "unreachable"
+
+
+def _demo_latency(plugin_type: str, rng: random.Random) -> int:
+    if plugin_type == "sqlfluff":
+        return rng.randint(40, 180)
+    if plugin_type == "mysql_probe":
+        return rng.randint(2, 20)
+    return rng.randint(5, 45)
+
+
+def _demo_metrics(
+    plugin_type: str, rng: random.Random, index: int, status: str
+) -> dict[str, Any]:
+    if plugin_type == "sqlfluff":
+        return {
+            "http_status": 503 if status in {"unhealthy", "unreachable"} else 200,
+            "checks_total": 6,
+            "workers_active": 0 if status == "unreachable" else rng.randint(6, 9),
+            "disk_usage_percent": 49.8,
+            "cpu_usage_percent": round(rng.uniform(9.0, 32.0), 1),
+            "service_version": "1.0.0",
+        }
+    if plugin_type == "mysql_probe":
+        return {
+            "server_version": "8.0.36",
+            "threads_connected": 0 if status == "unreachable" else rng.randint(8, 20),
+            "uptime_s": 30 * 86400 + index * SERVICE_SNAPSHOT_INTERVAL_S,
+            "slow_queries": rng.randint(0, 5),
+            "questions": 100_000 + index * 47,
+            "read_only": 1,
+        }
+    return {
+        "http_status": 500 if status in {"unhealthy", "unreachable"} else 200,
+        "body_bytes": 0 if status == "unreachable" else rng.randint(96, 256),
+    }
+
+
+def _demo_probe_rows(
+    plugin_type: str, anchor: datetime, seed: int
+) -> list[dict[str, Any]]:
+    rng = random.Random(seed + {"sqlfluff": 11, "http_generic": 23, "mysql_probe": 37}.get(plugin_type, 41))
+    rows: list[dict[str, Any]] = []
+    for index in range(SERVICE_SNAPSHOT_POINTS):
+        probed_at = anchor - timedelta(
+            seconds=(SERVICE_SNAPSHOT_POINTS - 1 - index) * SERVICE_SNAPSHOT_INTERVAL_S
+        )
+        status = _demo_status(plugin_type, rng.random())
+        rows.append(
+            {
+                "probed_at": console_iso(probed_at),
+                "status": status,
+                "latency_ms": _demo_latency(plugin_type, rng),
+                "summary": _SERVICE_STATUS_SUMMARY[plugin_type][status],
+                "metrics": _demo_metrics(plugin_type, rng, index, status),
+                "error": (
+                    None
+                    if status == "healthy"
+                    else _SERVICE_STATUS_SUMMARY[plugin_type][status]
+                ),
+            }
+        )
+    return rows
+
+
+def ensure_demo_services(
+    console_engine: Engine,
+    *,
+    anchor: datetime | None = None,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Create the three demo monitored services and 24 h probe history."""
+    repo = ServicesHubRepo(console_engine)
+    resolved_anchor = (anchor or utc_now()).replace(tzinfo=None)
+    rows: list[dict[str, Any]] = []
+    for spec in DEMO_SERVICES:
+        row = repo.get_by_name(str(spec["name"]))
+        if row is None:
+            row = repo.create(
+                str(spec["name"]),
+                str(spec["plugin_type"]),
+                dict(spec["config"]),
+                description=str(spec["description"]),
+                group_name=str(spec["group_name"]),
+                enabled=True,
+                poll_interval_s=int(spec["poll_interval_s"]),
+            )
+        service_id = int(row["id"])
+        if repo.count_snapshots(service_id) == 0:
+            history = _demo_probe_rows(str(spec["plugin_type"]), resolved_anchor, seed)
+            repo.bulk_record_snapshots(service_id, history)
+            last = history[-1]
+            repo.set_last_probe(
+                service_id,
+                status=str(last["status"]),
+                latency_ms=int(last["latency_ms"]),
+                summary=str(last["summary"]),
+                metrics=last["metrics"],
+                error=last["error"],
+                probed_at=str(last["probed_at"]),
+            )
+        refreshed = repo.get(service_id)
+        rows.append(refreshed or row)
+    return rows
+
+
 def seed_console_extras(
     console_engine: Engine,
     summary: SeedSummary,
@@ -1059,6 +1258,7 @@ def seed_console_extras(
     target_rows = _ensure_targets(console_engine)
     _seed_attribution(console_engine, summary.attribution)
     audit_entries = _seed_audit(console_engine, resolved_anchor)
+    ensure_demo_services(console_engine, anchor=resolved_anchor, seed=summary.seed)
     summary.targets = target_rows
     summary.audit_entries = audit_entries
     return summary
@@ -1097,6 +1297,10 @@ def clear_console_demo_data(console_engine: Engine) -> dict[str, int]:
         "agg_daily_rules",
         "agg_sla_daily",
         "integrity_runs",
+        "service_probe_snapshots",
+        "monitored_services",
+        "query_history",
+        "saved_queries",
     ]
     with console_engine.begin() as conn:
         for table_name in table_order:
@@ -1111,11 +1315,14 @@ def clear_console_demo_data(console_engine: Engine) -> dict[str, int]:
 __all__ = [
     "APPEAL_RATE",
     "DAYS",
+    "DEMO_SERVICES",
     "EXPORT_HTML_FILE_LIMIT",
     "JOBS_PER_DAY",
     "NULL_APPEAL_ROWS",
+    "SERVICE_SNAPSHOT_POINTS",
     "SeedSummary",
     "clear_console_demo_data",
+    "ensure_demo_services",
     "ensure_demo_targets",
     "reset_service_db",
     "seed_console_extras",

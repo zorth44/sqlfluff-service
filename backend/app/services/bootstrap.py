@@ -28,13 +28,17 @@ from ..config import Settings
 from ..demo.seeder import (
     SeedSummary,
     clear_console_demo_data,
+    ensure_demo_services,
     ensure_demo_targets,
     seed_demo,
     service_db_has_rows,
 )
 from ..domain.enums import Role
+from ..logging import redact
+from ..source.dialect import DIALECT_NONE
 from ..source.engine import (
     SourceEngineInfo,
+    create_source_engine_from_url_gracefully,
     create_source_engine_gracefully,
     create_writable_sqlite_engine,
 )
@@ -43,6 +47,14 @@ from ..store import Repos, check_store_health, create_console_engine, init_conso
 from ..upstream.base import ServiceClient
 from ..upstream.demo_client import DemoServiceClient
 from ..upstream.http_client import HttpServiceClient
+from .datasource_service import (
+    ENV_DATASOURCE_NAME,
+    SOURCE_FINGERPRINT_KEY,
+    build_datasource_url,
+    clear_derived_data,
+    dialect_hint,
+    source_fingerprint,
+)
 from .demo_service import DemoService
 from .health_poller import HealthPoller
 from .integrity_service import IntegrityService
@@ -71,6 +83,8 @@ class BootstrapContext:
     demo_service: DemoService
     demo_seeded: bool = False
     demo_summary: SeedSummary | None = None
+    source_datasource_id: int | None = None
+    source_fingerprint: str | None = None
     startup: dict[str, Any] = field(default_factory=dict)
 
     def source_status(self) -> dict[str, Any]:
@@ -78,6 +92,7 @@ class BootstrapContext:
             "configured": self.source is not None,
             "available": self.source_available,
             "error": self.source_error,
+            "active_datasource_id": self.source_datasource_id,
         }
 
 
@@ -112,6 +127,131 @@ def _service_db_empty(url: str) -> bool:
         engine.dispose()
 
 
+def _scrub_error(exc: BaseException, password: Any = None) -> str:
+    message = f"{type(exc).__name__}: {exc}"
+    if password is not None and str(password):
+        message = message.replace(str(password), "[REDACTED]")
+    return redact(message)
+
+
+def _env_datasource_fields(settings: Settings) -> dict[str, Any] | None:
+    """Derive a datasource row from the legacy service/MYSQL_* environment."""
+    raw_url = (settings.service_database_url or "").strip()
+    if raw_url:
+        db_type = "sqlite" if raw_url.lower().startswith("sqlite") else "mysql"
+        return {
+            "db_type": db_type,
+            "raw_url": raw_url,
+            "host": None,
+            "port": 3306,
+            "username": None,
+            "password": None,
+            "database_name": None,
+        }
+    if settings.mysql_database_host and settings.mysql_database_name:
+        password = (
+            settings.mysql_database_password.get_secret_value()
+            if settings.mysql_database_password is not None
+            else None
+        )
+        return {
+            "db_type": "mysql",
+            "host": settings.mysql_database_host,
+            "port": settings.mysql_database_port,
+            "username": settings.mysql_database_username,
+            "password": password,
+            "database_name": settings.mysql_database_name,
+            "raw_url": None,
+        }
+    return None
+
+
+def auto_seed_env_datasource(settings: Settings, repos: Repos) -> dict[str, Any] | None:
+    """Persist the env-provided source as the active named datasource."""
+    fields = _env_datasource_fields(settings)
+    if fields is None:
+        return None
+    existing = repos.datasources.get_by_name(ENV_DATASOURCE_NAME)
+    if existing is not None:
+        updated = repos.datasources.update(int(existing["id"]), **fields)
+        if updated is None:  # pragma: no cover - defensive
+            return None
+        return repos.datasources.set_active(int(updated["id"]))
+    created = repos.datasources.create(ENV_DATASOURCE_NAME, is_active=True, **fields)
+    return repos.datasources.set_active(int(created["id"])) or created
+
+
+def _resolve_startup_source(
+    settings: Settings, repos: Repos, console_engine: Engine
+) -> tuple[SourceEngineInfo, int | None, str | None, dict[str, Any] | None]:
+    if settings.demo_mode:
+        return create_source_engine_gracefully(settings), None, None, None
+
+    active = repos.datasources.get_active()
+    if active is None:
+        try:
+            active = auto_seed_env_datasource(settings, repos)
+        except Exception as exc:
+            logger.warning(
+                "env_datasource_seed_failed",
+                extra={"error": _scrub_error(exc)[:300]},
+            )
+            active = None
+    if active is None:
+        return (
+            SourceEngineInfo(
+                engine=None,
+                dialect=DIALECT_NONE,
+                url_present=False,
+                available=False,
+                error="source database is not configured",
+            ),
+            None,
+            None,
+            None,
+        )
+
+    datasource_id = int(active["id"])
+    meta = {
+        "id": datasource_id,
+        "name": str(active.get("name") or ""),
+        "db_type": str(active.get("db_type") or "mysql"),
+    }
+    password = active.get("password")
+    try:
+        url = build_datasource_url(active)
+        fingerprint: str | None = source_fingerprint(active)
+    except Exception as exc:
+        message = _scrub_error(exc, password)
+        logger.error(
+            "startup_datasource_invalid",
+            extra={"datasource_id": datasource_id, "error": message[:300]},
+        )
+        meta["error"] = message
+        info = SourceEngineInfo(
+            engine=None,
+            dialect=dialect_hint(active),
+            url_present=True,
+            available=False,
+            error=message,
+        )
+        return info, datasource_id, None, meta
+
+    info = create_source_engine_from_url_gracefully(url, settings)
+    persisted = repos.operations.get_state_json(SOURCE_FINGERPRINT_KEY)
+    if persisted is not None and str(persisted) != fingerprint:
+        try:
+            clear_derived_data(console_engine)
+            logger.info(
+                "startup_datasource_changed_cleared_data",
+                extra={"datasource_id": datasource_id},
+            )
+        except Exception:
+            logger.exception("startup_datasource_clear_failed")
+    repos.operations.set_state(SOURCE_FINGERPRINT_KEY, fingerprint)
+    return info, datasource_id, fingerprint, meta
+
+
 async def bootstrap(settings: Settings) -> BootstrapContext:
     if settings.demo_mode:
         settings.demo_dir.mkdir(parents=True, exist_ok=True)
@@ -141,8 +281,17 @@ async def bootstrap(settings: Settings) -> BootstrapContext:
             demo_seeded = True
             startup["seeded"] = demo_summary.to_dict()
         ensure_demo_targets(console_engine)
+        ensure_demo_services(
+            console_engine, seed=settings.demo_seed_value
+        )
 
-    source_info: SourceEngineInfo = create_source_engine_gracefully(settings)
+    source_info, source_datasource_id, source_fingerprint_value, datasource_meta = (
+        _resolve_startup_source(settings, repos, console_engine)
+    )
+    if datasource_meta is not None:
+        startup["datasource"] = datasource_meta
+    if source_info.error and not settings.demo_mode:
+        startup["source_error"] = source_info.error
     source: SourceRepo | None = None
     if source_info.engine is not None:
         source = SourceRepo(
@@ -179,6 +328,8 @@ async def bootstrap(settings: Settings) -> BootstrapContext:
         demo_service=demo_service,
         demo_seeded=demo_seeded,
         demo_summary=demo_summary,
+        source_datasource_id=source_datasource_id,
+        source_fingerprint=source_fingerprint_value,
         startup=startup,
     )
 
@@ -233,6 +384,7 @@ async def shutdown(context: BootstrapContext) -> None:
 
 __all__ = [
     "BootstrapContext",
+    "auto_seed_env_datasource",
     "bootstrap",
     "bootstrap_sync",
     "ensure_bootstrap_admin",

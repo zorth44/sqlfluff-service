@@ -50,7 +50,10 @@ const RulesPage = lazyPage(() => import('@/features/quality/RulesPage'));
 const IntegrityPage = lazyPage(() => import('@/features/trust/IntegrityPage'));
 const AuditPage = lazyPage(() => import('@/features/trust/AuditPage'));
 const PlaygroundPage = lazyPage(() => import('@/features/tools/PlaygroundPage'));
+const ExplorerPage = lazyPage(() => import('@/features/tools/ExplorerPage'));
+const ServicesHubPage = lazyPage(() => import('@/features/services/ServicesHubPage'));
 const InstancesPage = lazyPage(() => import('@/features/admin/InstancesPage'));
+const DatasourcesPage = lazyPage(() => import('@/features/admin/DatasourcesPage'));
 const UsersPage = lazyPage(() => import('@/features/admin/UsersPage'));
 const ThresholdsPage = lazyPage(() => import('@/features/admin/ThresholdsPage'));
 const NotFoundPage = lazyPage(() => import('@/features/StatusPages'));
@@ -81,6 +84,9 @@ export const router = createBrowserRouter([
       { path: 'instances', element: InstancesPage },
       { path: 'trust/audit', element: guarded(AuditPage, 'admin.audit') },
       { path: 'tools/playground', element: guarded(PlaygroundPage, 'tools.playground') },
+      { path: 'tools/explorer', element: guarded(ExplorerPage, 'read.core') },
+      { path: 'services', element: guarded(ServicesHubPage, 'read.core') },
+      { path: 'settings/datasources', element: guarded(DatasourcesPage, 'read.core') },
       { path: 'settings/users', element: guarded(UsersPage, 'admin.users') },
       { path: 'settings/thresholds', element: guarded(ThresholdsPage, 'admin.settings') },
       { path: '*', element: NotFoundPage },

@@ -17,7 +17,7 @@ import contextlib
 import logging
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -55,6 +55,8 @@ STATE_CONSECUTIVE_FAILURES = "consecutive_failures"
 STATE_BACKFILL_CURSOR_ID = "backfill_cursor_id"
 STATE_BACKFILL_STARTED_AT = "backfill_started_at"
 STATE_BACKFILL_DONE = "backfill_done"
+
+TICK_BUSY = "tick already running"
 
 TERMINAL_JOB_VALUES: frozenset[str] = frozenset(
     {JobStatus.COMPLETED.value, JobStatus.PARTIALLY_COMPLETED.value, JobStatus.FAILED.value}
@@ -125,6 +127,37 @@ class Poller:
         self._tick_lock = threading.Lock()
         self._backfill_lock = threading.Lock()
         self._last_worker_snapshot = 0.0
+        self._source_generation = 0
+
+    # --- source lifecycle -------------------------------------------------
+    @property
+    def source(self) -> SourceRepo | None:
+        return self._source
+
+    @property
+    def source_generation(self) -> int:
+        return self._source_generation
+
+    def replace_source(
+        self,
+        source: SourceRepo | None,
+        *,
+        while_locked: Callable[[], None] | None = None,
+    ) -> int:
+        """Swap the source while no poll tick is in flight.
+
+        ``while_locked`` runs inside the tick lock, so hot-swap callers can
+        clear stale read-model rows before a new tick observes the new source.
+        The generation counter makes an in-flight backfill abort at its next
+        safe boundary instead of writing rows fetched from the old source.
+        """
+        with self._tick_lock:
+            self._source = source
+            self._source_generation += 1
+            self._last_worker_snapshot = 0.0
+            if while_locked is not None:
+                while_locked()
+        return self._source_generation
 
     # --- public API -------------------------------------------------------
     async def run_once(self) -> dict[str, Any]:
@@ -173,7 +206,7 @@ class Poller:
             "error": None,
         }
         if not self._tick_lock.acquire(blocking=False):
-            stats["error"] = "tick already running"
+            stats["error"] = TICK_BUSY
             return stats
         started = time.perf_counter()
         try:
@@ -618,6 +651,8 @@ class Poller:
         if not self._backfill_lock.acquire(blocking=False):
             stats["skipped"] = "backfill already running"
             return stats
+        generation = self._source_generation
+        source = self._source
         try:
             if not force:
                 if self._backfill_done():
@@ -638,7 +673,10 @@ class Poller:
                 STATE_BACKFILL_STARTED_AT, started_at
             )
             while stats["batches"] < max_batches:
-                rows = self._source.backfill_jobs_batch(cursor, 200)
+                if self._source_changed(generation):
+                    stats["skipped"] = "source changed during backfill"
+                    return stats
+                rows = source.backfill_jobs_batch(cursor, 200)
                 if not rows:
                     self._repos.operations.set_state(STATE_BACKFILL_DONE, 1)
                     self._repos.operations.set_state(
@@ -646,14 +684,20 @@ class Poller:
                     )
                     stats["done"] = True
                     break
+                if self._source_changed(generation):
+                    stats["skipped"] = "source changed during backfill"
+                    return stats
                 ids = [str(row["job_id"]) for row in rows]
-                aggregates = self._source.task_aggregates(ids)
+                aggregates = source.task_aggregates(ids)
                 jobs = {str(row["job_id"]): row for row in rows}
                 existing = {
                     str(row["job_id"]): row
                     for row in self._repos.read_model.get_jobs_by_ids(ids)
                 }
                 now_iso = utc_now_iso()
+                if self._source_changed(generation):
+                    stats["skipped"] = "source changed during backfill"
+                    return stats
                 self._repos.read_model.upsert_jobs_bulk(
                     [
                         self._job_row(
@@ -663,14 +707,17 @@ class Poller:
                     ]
                 )
                 for job_id in ids:
-                    tasks = self._source.all_tasks_for_job(job_id)
+                    if self._source_changed(generation):
+                        stats["skipped"] = "source changed during backfill"
+                        return stats
+                    tasks = source.all_tasks_for_job(job_id)
                     worker_map = self._attribution_worker_map(
                         [str(task["task_id"]) for task in tasks]
                     )
                     self._repos.read_model.upsert_tasks_bulk(
                         [self._task_row(task, worker_map, now_iso) for task in tasks]
                     )
-                    rules = self._source.job_rule_summary(job_id)
+                    rules = source.job_rule_summary(job_id)
                     self._repos.read_model.replace_job_rules(job_id, rules)
                     self._repos.read_model.update_job(
                         job_id,
@@ -698,6 +745,9 @@ class Poller:
             return stats
         finally:
             self._backfill_lock.release()
+
+    def _source_changed(self, generation: int) -> bool:
+        return generation != self._source_generation
 
     def _backfill_done(self) -> bool:
         value = self._repos.operations.get_state_json(STATE_BACKFILL_DONE, 0)
@@ -753,4 +803,5 @@ __all__ = [
     "STATE_LAST_POLL_AT",
     "STATE_LAST_POLL_ERROR",
     "STATE_LAST_POLL_MS",
+    "TICK_BUSY",
 ]

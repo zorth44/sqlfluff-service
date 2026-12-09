@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import type { HealthSnapshot, InstanceHealth, KnownIssue } from '@/api/types';
 import {
+  useCheckAllInstances,
   useCheckInstance,
   useCreateInstance,
   useDeleteInstance,
@@ -89,7 +90,7 @@ const copy = {
   formName: '实例名称',
   formNamePlaceholder: '如 prod-a',
   formUrl: '服务地址',
-  formUrlPlaceholder: 'https://sqlfluff-a.internal:8000',
+  formUrlPlaceholder: 'http://10.20.30.40:8000',
   formTls: '校验 TLS 证书',
   formTlsHint: '关闭后不验证上游证书，仅限受控内网使用。',
   formEnabled: '启用巡检',
@@ -98,7 +99,17 @@ const copy = {
   formCaPlaceholder: '/etc/ssl/certs/internal-ca.pem',
   formCaHint: '可选；留空使用系统信任库。',
   formEditTlsNote: 'TLS 校验与 CA 路径不会在健康响应中回显；本次编辑保持原值。',
-  ssrfHint: '地址会经过 SSRF 校验：仅允许 http(s)，且不能指向回环、私网或云元数据地址。',
+  ssrfHint:
+    '支持内网 IP、域名或容器名，例如 http://10.20.30.40:8000（末尾 / 或 /api/v1 会自动规范化）。',
+  allCheck: '全部巡检',
+  checkingAll: '巡检中…',
+  allCheckDone: '全部巡检完成',
+  allCheckPartial: '全部巡检完成（部分失败）',
+  allCheckFailed: '全部巡检失败',
+  noEnabled: '没有已启用的实例',
+  enabledSummary: (n: number) => `将巡检 ${n} 个已启用实例`,
+  knownIssueChip: 'MYSQL_* 拆分配置',
+  knownIssueHealthy: '已识别 MYSQL_* 拆分配置：数据库连接正常，该项按「正常」处理。',
   save: '保存',
   saving: '保存中…',
   cancel: '取消',
@@ -143,7 +154,7 @@ const copy = {
   mutationsDisabled: '写操作已被运维开关禁用',
   adminOnly: '仅管理员可编辑实例',
   ssrfBlocked:
-    '目标地址被 SSRF 防护阻止：仅允许受信任的 http(s) 服务端点，不能指向回环、私网或云元数据地址。',
+    '该地址未被接受：请确认使用 http(s)，并填写可从控制台容器访问的内网 IP、域名或容器名。',
   validationFailed: '目标校验失败，请检查地址与字段格式。',
   totalChecks: (passed: number, total: number) => `${formatInteger(passed)} / ${formatInteger(total)}`,
 };
@@ -316,14 +327,18 @@ function CheckCell({
   const Icon = CHECK_ICONS[checkKey as keyof typeof CHECK_ICONS] ?? Activity;
   const detail = checkDetail(checkKey, value);
   const annotated = Boolean(knownIssue);
+  // The backend heals the MYSQL_* split-config false positive to `healthy`;
+  // present it as a calm info chip rather than a warning block.
+  const healed = annotated && status === 'healthy';
 
   return (
     <div
       className={cn(
         'min-w-0 bg-panel px-3 py-2.5',
-        annotated && 'bg-[color-mix(in_srgb,var(--warn)_7%,var(--panel))]',
+        healed && 'bg-[color-mix(in_srgb,var(--ok)_6%,var(--panel))]',
+        annotated && !healed && 'bg-[color-mix(in_srgb,var(--warn)_7%,var(--panel))]',
       )}
-      title={annotated ? knownIssue?.note : detail}
+      title={healed ? copy.knownIssueHealthy : annotated ? knownIssue?.note : detail}
     >
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex min-w-0 items-center gap-1.5 text-[10px] text-faint">
@@ -336,13 +351,29 @@ function CheckCell({
           style={{ backgroundColor: statusColor(status) }}
         />
       </div>
-      <div className="mt-1.5 flex items-center gap-1.5">
-        <span className="text-[10.5px] font-medium text-ink">{statusLabel(status)}</span>
-        {annotated && (
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+        <span
+          className={cn(
+            'text-[10.5px] font-medium',
+            healed ? 'text-ok-ink' : 'text-ink',
+          )}
+        >
+          {statusLabel(status)}
+        </span>
+        {healed ? (
+          <Badge
+            tone="neutral"
+            size="sm"
+            icon={<Info size={9} strokeWidth={1.9} />}
+            title={copy.knownIssueHealthy}
+          >
+            {copy.knownIssueChip}
+          </Badge>
+        ) : annotated ? (
           <Badge tone="warn" size="sm">
             {copy.knownIssue}
           </Badge>
-        )}
+        ) : null}
       </div>
       <div className="mt-0.5 truncate text-[10px] text-muted" title={detail}>
         {detail}
@@ -459,6 +490,7 @@ export default function InstancesPage() {
   const { toast } = useToast();
   const instances = useInstances();
   const checkMutation = useCheckInstance();
+  const checkAllMutation = useCheckAllInstances();
   const updateMutation = useUpdateInstance();
   const deleteMutation = useDeleteInstance();
   const createMutation = useCreateInstance();
@@ -482,6 +514,7 @@ export default function InstancesPage() {
         : undefined;
 
   const items = instances.data?.items ?? [];
+  const enabledCount = items.filter((item) => item.enabled).length;
   const counts = useMemo(
     () => ({
       healthy: items.filter((item) => item.overall_status === 'healthy').length,
@@ -554,8 +587,17 @@ export default function InstancesPage() {
           },
         },
         {
-          onSuccess: () => {
-            toast({ title: copy.updated, description: body.name, variant: 'success' });
+          onSuccess: (health) => {
+            toast({
+              title: copy.updated,
+              description: `${body.name} · ${statusLabel(health.overall_status)} · ${formatDurationMs(health.response_ms)}`,
+              variant:
+                health.overall_status === 'healthy'
+                  ? 'success'
+                  : health.overall_status === 'warning'
+                    ? 'warning'
+                    : 'error',
+            });
             setDialog(null);
           },
           onError: (error) => setServerError(targetErrorText(error)),
@@ -563,8 +605,17 @@ export default function InstancesPage() {
       );
     } else {
       createMutation.mutate(body, {
-        onSuccess: () => {
-          toast({ title: copy.created, description: body.name, variant: 'success' });
+        onSuccess: (health) => {
+          toast({
+            title: copy.created,
+            description: `${body.name} · ${statusLabel(health.overall_status)} · ${formatDurationMs(health.response_ms)}`,
+            variant:
+              health.overall_status === 'healthy'
+                ? 'success'
+                : health.overall_status === 'warning'
+                  ? 'warning'
+                  : 'error',
+          });
           setDialog(null);
         },
         onError: (error) => setServerError(targetErrorText(error)),
@@ -595,6 +646,39 @@ export default function InstancesPage() {
         });
       },
     });
+  };
+
+  const runAllChecks = () => {
+    const enabled = items.filter((item) => item.enabled);
+    if (enabled.length === 0) {
+      toast({ title: copy.noEnabled, variant: 'info' });
+      return;
+    }
+    checkAllMutation.mutate(
+      { targetIds: enabled.map((item) => item.target_id) },
+      {
+        onSuccess: (summary) => {
+          const healthy = summary.by_status.healthy ?? 0;
+          const warning = summary.by_status.warning ?? 0;
+          const failing =
+            (summary.by_status.unhealthy ?? 0) +
+            (summary.by_status.unreachable ?? 0);
+          toast({
+            title: summary.failed > 0 ? copy.allCheckPartial : copy.allCheckDone,
+            description: `${formatInteger(summary.checked)} 个实例 · 正常 ${formatInteger(healthy)} · 告警 ${formatInteger(warning)} · 异常 ${formatInteger(failing)}${
+              summary.failed > 0 ? ` · 请求失败 ${formatInteger(summary.failed)}` : ''
+            }`,
+            variant: summary.failed > 0 || failing > 0 ? 'warning' : 'success',
+          });
+        },
+        onError: (error) =>
+          toast({
+            title: copy.allCheckFailed,
+            description: errorText(error),
+            variant: 'error',
+          }),
+      },
+    );
   };
 
   const toggleTarget = (instance: InstanceHealth) => {
@@ -639,6 +723,27 @@ export default function InstancesPage() {
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <FreshnessBadge freshness={instances.data?.freshness} tier="T1" />
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={checkAllMutation.isPending}
+            disabled={
+              !canCheck ||
+              enabledCount === 0 ||
+              checkMutation.isPending ||
+              checkAllMutation.isPending
+            }
+            title={
+              checkBlockedReason ??
+              (enabledCount === 0 ? copy.noEnabled : copy.enabledSummary(enabledCount))
+            }
+            leadingIcon={
+              checkAllMutation.isPending ? undefined : <RefreshCw size={12} strokeWidth={1.9} />
+            }
+            onClick={runAllChecks}
+          >
+            {checkAllMutation.isPending ? copy.checkingAll : copy.allCheck}
+          </Button>
           {canAdmin && (
             <Button
               variant="primary"
@@ -738,6 +843,9 @@ export default function InstancesPage() {
             const passedChecks = CHECK_KEYS.filter(
               (key) => checkStatus(checks[key]) === 'healthy',
             ).length;
+            const hasOpenIssues = knownIssues.some(
+              (issue) => checkStatus(checks[issue.check]) !== 'healthy',
+            );
 
             return (
               <Card key={instance.target_id} className="relative overflow-hidden">
@@ -758,17 +866,28 @@ export default function InstancesPage() {
                       <Badge tone={instance.enabled ? 'accent' : 'muted'} size="sm">
                         {instance.enabled ? copy.enabled : copy.disabled}
                       </Badge>
-                      {knownIssues.map((issue) => (
-                        <Badge
-                          key={`${issue.check}-${issue.note}`}
-                          tone="warn"
-                          size="sm"
-                          icon={<AlertTriangle size={9} strokeWidth={2} />}
-                          title={issue.note}
-                        >
-                          {copy.knownIssue} · {issue.check}
-                        </Badge>
-                      ))}
+                      {knownIssues.map((issue) => {
+                        const healed = checkStatus(checks[issue.check]) === 'healthy';
+                        return (
+                          <Badge
+                            key={`${issue.check}-${issue.note}`}
+                            tone={healed ? 'neutral' : 'warn'}
+                            size="sm"
+                            icon={
+                              healed ? (
+                                <Info size={9} strokeWidth={1.9} />
+                              ) : (
+                                <AlertTriangle size={9} strokeWidth={2} />
+                              )
+                            }
+                            title={healed ? copy.knownIssueHealthy : issue.note}
+                          >
+                            {healed
+                              ? copy.knownIssueChip
+                              : `${copy.knownIssue} · ${issue.check}`}
+                          </Badge>
+                        );
+                      })}
                     </div>
                     <div className="mono mt-1 max-w-[70ch] truncate text-[10.5px] text-faint" title={instance.base_url}>
                       {instance.base_url}
@@ -877,17 +996,50 @@ export default function InstancesPage() {
                 </div>
 
                 {knownIssues.length > 0 && (
-                  <div className="border-t border-line bg-warn-soft px-4 py-2">
-                    <div className="eyebrow mb-1 text-warn-ink">{copy.knownIssuesTitle}</div>
+                  <div
+                    className={cn(
+                      'border-t border-line px-4 py-2',
+                      hasOpenIssues
+                        ? 'bg-warn-soft'
+                        : 'bg-[color-mix(in_srgb,var(--ok)_5%,transparent)]',
+                    )}
+                  >
+                    <div
+                      className={cn(
+                        'eyebrow mb-1',
+                        hasOpenIssues ? 'text-warn-ink' : 'text-ok-ink',
+                      )}
+                    >
+                      {hasOpenIssues ? copy.knownIssuesTitle : copy.knownIssueChip}
+                    </div>
                     <ul className="space-y-0.5">
-                      {knownIssues.map((issue) => (
-                        <li
-                          key={`${issue.check}-${issue.note}`}
-                          className="text-[10px] leading-relaxed text-warn-ink"
-                        >
-                          <span className="mono">{issue.check}</span> · {issue.note}
-                        </li>
-                      ))}
+                      {knownIssues.map((issue) => {
+                        const healed = checkStatus(checks[issue.check]) === 'healthy';
+                        return (
+                          <li
+                            key={`${issue.check}-${issue.note}`}
+                            className={cn(
+                              'text-[10px] leading-relaxed',
+                              healed ? 'text-muted' : 'text-warn-ink',
+                            )}
+                          >
+                            {healed ? (
+                              <span className="inline-flex items-start gap-1.5">
+                                <Info
+                                  size={10}
+                                  strokeWidth={1.9}
+                                  className="mt-0.5 shrink-0 text-ok-ink"
+                                />
+                                {copy.knownIssueHealthy}
+                              </span>
+                            ) : (
+                              <>
+                                <span className="mono">{issue.check}</span> · {issue.note}
+                              </>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 )}

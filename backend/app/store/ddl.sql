@@ -60,6 +60,25 @@ CREATE TABLE targets (
   created_by      INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 
+CREATE TABLE datasources (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  name           TEXT NOT NULL UNIQUE,
+  db_type        TEXT NOT NULL DEFAULT 'mysql',   -- mysql|sqlite
+  host           TEXT,
+  port           INTEGER DEFAULT 3306,
+  username       TEXT,
+  password       TEXT,                            -- never returned by the API
+  database_name  TEXT,
+  raw_url        TEXT,                            -- alternative to structured fields
+  is_active      INTEGER NOT NULL DEFAULT 0,
+  last_status    TEXT,                            -- ok|error
+  last_error     TEXT,
+  last_tested_at TEXT,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX idx_datasources_active ON datasources(is_active);
+
 CREATE TABLE health_snapshots (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   target_id       INTEGER NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
@@ -395,3 +414,64 @@ CREATE TABLE integrity_runs (
   results_json  TEXT,
   triggered_by  INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
+
+-- Explorer / read-only SQL console -----------------------------------------
+
+CREATE TABLE saved_queries (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  sql_text    TEXT NOT NULL,
+  category    TEXT NOT NULL DEFAULT '自定义',
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE query_history (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  sql_text    TEXT NOT NULL,
+  dialect     TEXT,
+  row_count   INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  status      TEXT NOT NULL CHECK (status IN ('success','error','blocked')),
+  error       TEXT,
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX idx_query_history_created ON query_history(created_at DESC);
+CREATE INDEX idx_query_history_status  ON query_history(status, created_at DESC);
+
+-- Multi-service monitoring hub ---------------------------------------------
+
+CREATE TABLE monitored_services (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  name              TEXT NOT NULL UNIQUE,
+  plugin_type       TEXT NOT NULL,
+  description       TEXT NOT NULL DEFAULT '',
+  group_name        TEXT NOT NULL DEFAULT '默认分组',
+  config_json       TEXT NOT NULL,
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  poll_interval_s   INTEGER NOT NULL DEFAULT 60,
+  last_status       TEXT,
+  last_latency_ms   INTEGER,
+  last_summary      TEXT,
+  last_metrics_json TEXT,
+  last_error        TEXT,
+  last_probed_at    TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX idx_monitored_services_enabled ON monitored_services(enabled);
+
+CREATE TABLE service_probe_snapshots (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  service_id   INTEGER NOT NULL REFERENCES monitored_services(id) ON DELETE CASCADE,
+  probed_at    TEXT NOT NULL,
+  status       TEXT NOT NULL,
+  latency_ms   INTEGER,
+  summary      TEXT,
+  metrics_json TEXT,
+  error        TEXT
+);
+CREATE INDEX idx_service_probes_service_time
+  ON service_probe_snapshots(service_id, probed_at DESC);
+CREATE INDEX idx_service_probes_time ON service_probe_snapshots(probed_at DESC);

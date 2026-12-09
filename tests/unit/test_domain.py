@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from datetime import datetime
 
 import pytest
@@ -29,7 +30,12 @@ from app.domain.severity import (
 from app.services.audit_service import AuditActor, AuditService
 from app.store import Repos, create_console_engine, init_console_store
 from app.store.models import audit_log
-from app.upstream.ssrf import SSRFError, TargetPolicy, validate_target_url
+from app.upstream.ssrf import (
+    SSRFError,
+    TargetPolicy,
+    normalize_base_url,
+    validate_target_url,
+)
 
 
 @pytest.mark.parametrize(
@@ -188,6 +194,46 @@ def test_ssrf_target_policy() -> None:
             "http://sqlfluff-b.intra",
             allowlisted,
             resolver=lambda _host, _port: ["10.0.0.10"],
+        )
+
+
+def test_ssrf_normalizes_pasted_urls_and_relaxes_intranet() -> None:
+    assert normalize_base_url(" http://10.1.2.3:8000/ ") == "http://10.1.2.3:8000"
+    assert (
+        normalize_base_url("http://10.1.2.3:8000/api/v1/health/")
+        == "http://10.1.2.3:8000"
+    )
+    assert normalize_base_url("http://10.1.2.3:8000/api/v1") == "http://10.1.2.3:8000"
+
+    policy = TargetPolicy(allow_private=True)
+    pinned = validate_target_url(" http://10.1.2.3:8000/api/v1/health/ ", policy)
+    assert pinned.base_url == "http://10.1.2.3:8000"
+    assert pinned.build_url("/api/v1/health") == "http://10.1.2.3:8000/api/v1/health"
+
+    # Link-local intranet addresses are allowed; the metadata endpoint is not.
+    link_local = validate_target_url("http://169.254.10.10:8000", policy)
+    assert link_local.resolved_ip == "169.254.10.10"
+    with pytest.raises(SSRFError):
+        validate_target_url("http://169.254.169.254", policy)
+
+    # Hosts-file/container names may not resolve at validation time; in
+    # offline-intranet mode the connection is attempted directly instead.
+    def _unresolvable(_host: str, _port: int) -> list[str]:
+        raise socket.gaierror("name not known")
+
+    fallback = validate_target_url(
+        "http://sqlfluff-service:8000", policy, resolver=_unresolvable
+    )
+    assert fallback.hostname == "sqlfluff-service"
+    assert fallback.resolved_ip == "sqlfluff-service"
+    assert fallback.build_url("/api/v1/health") == (
+        "http://sqlfluff-service:8000/api/v1/health"
+    )
+    with pytest.raises(SSRFError):
+        validate_target_url(
+            "http://sqlfluff-service:8000",
+            TargetPolicy(allow_private=False),
+            resolver=_unresolvable,
         )
 
 

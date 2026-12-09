@@ -31,6 +31,10 @@ export const queryKeys = {
       ['instance', String(targetId), 'history', window] as const,
   },
 
+  datasources: {
+    list: ['datasources'] as const,
+  },
+
   jobs: {
     list: (params: object) => ['jobs', stableParamsKey(params)] as const,
     detail: (jobId: string) => ['job', jobId] as const,

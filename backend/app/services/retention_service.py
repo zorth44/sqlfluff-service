@@ -29,6 +29,8 @@ LOG_RETENTION_DAYS = 7
 MUTATION_RETENTION_DAYS = 7
 ROLLUP_RETENTION_DAYS = 400
 ATTRIBUTION_RETENTION_DAYS = 60
+SERVICE_SNAPSHOT_RETENTION_DAYS = 7
+QUERY_HISTORY_RETENTION_DAYS = 90
 
 
 class RetentionService:
@@ -55,6 +57,12 @@ class RetentionService:
                 now - timedelta(days=ATTRIBUTION_RETENTION_DAYS)
             )
             mutation_before = console_iso(now - timedelta(days=MUTATION_RETENTION_DAYS))
+            service_before = console_iso(
+                now - timedelta(days=SERVICE_SNAPSHOT_RETENTION_DAYS)
+            )
+            history_before = console_iso(
+                now - timedelta(days=QUERY_HISTORY_RETENTION_DAYS)
+            )
             rollup_cutoff = (
                 now.date() - timedelta(days=ROLLUP_RETENTION_DAYS)
             ).isoformat()
@@ -75,6 +83,12 @@ class RetentionService:
                 integrity_before=log_before,
             )
             mutations = self._repos.operations.prune_operations(before=mutation_before)
+            service_snapshots = self._repos.services.prune_snapshots_before(
+                cutoff=service_before
+            )
+            query_history = self._repos.queries.prune_history_before(
+                cutoff=history_before
+            )
             self._repos.rollups.delete_rollups_before(cutoff_day=rollup_cutoff)
             # audit_log is intentionally absent from this method (I7).
             result = {
@@ -87,6 +101,8 @@ class RetentionService:
                 "upstream_call_log": upstream,
                 "integrity_runs": integrity,
                 "mutation_operations": mutations,
+                "service_probe_snapshots": service_snapshots,
+                "query_history": query_history,
                 "rollups_before_day": rollup_cutoff,
             }
             logger.info("retention_run", extra={"result": result})
@@ -114,9 +130,11 @@ __all__ = [
     "JOBS_RETENTION_DAYS",
     "LOG_RETENTION_DAYS",
     "MUTATION_RETENTION_DAYS",
+    "QUERY_HISTORY_RETENTION_DAYS",
     "RETENTION_INTERVAL_SECONDS",
     "ROLLUP_RETENTION_DAYS",
     "RetentionService",
+    "SERVICE_SNAPSHOT_RETENTION_DAYS",
     "TASKS_RETENTION_DAYS",
     "WORKER_SNAPSHOT_RETENTION_DAYS",
 ]

@@ -15,7 +15,12 @@ from ...config import Settings
 from ...domain.enums import AuditResult, Permission
 from ...errors import ErrorCode, OpsError
 from ...services.auth_service import AuthIdentity
-from ...upstream.ssrf import SSRFError, TargetPolicy, validate_target_url
+from ...upstream.ssrf import (
+    SSRFError,
+    TargetPolicy,
+    normalize_base_url,
+    validate_target_url,
+)
 from ..deps import (
     AppContainer,
     audit_actor,
@@ -54,11 +59,12 @@ class InstanceUpdateRequest(BaseModel):
 
 
 def _validate_base_url(settings: Settings, base_url: str) -> str:
+    normalized = normalize_base_url(base_url)
     try:
-        validate_target_url(base_url.strip(), TargetPolicy.from_settings(settings))
+        validate_target_url(normalized, TargetPolicy.from_settings(settings))
     except SSRFError as exc:
         raise OpsError(ErrorCode.TARGET_BLOCKED, str(exc)) from exc
-    return base_url.strip()
+    return normalized
 
 
 def _target_or_404(container: AppContainer, target_id: int) -> dict[str, Any]:
@@ -99,6 +105,31 @@ def _audit(
 def _health_payload(container: AppContainer, target: dict[str, Any]) -> dict[str, Any]:
     snapshot = container.repos.targets.latest_health(int(target["id"]))
     return instance_health_payload(target, snapshot)
+
+
+async def _initial_health_check(
+    container: AppContainer, target: dict[str, Any]
+) -> dict[str, Any]:
+    """Refresh health immediately for a newly-enabled instance.
+
+    A failed probe must never fail the CRUD call; the snapshot (or its absence)
+    simply reflects the live result.  Returns the refreshed target row.
+    """
+    if not bool(int(target.get("enabled") or 0)):
+        return target
+    poller = container.health_poller
+    if poller is None:
+        return target
+    try:
+        await poller.check_target(int(target["id"]))
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(
+            "instance_initial_health_check_failed",
+            extra={"target_id": target.get("id"), "error": type(exc).__name__},
+        )
+        return target
+    refreshed = container.repos.targets.get(int(target["id"]))
+    return refreshed or target
 
 
 @router.get("/instances")
@@ -178,6 +209,7 @@ async def create_instance(
         raise OpsError(
             ErrorCode.VALIDATION_ERROR, "实例名称已存在", details={"field": "name"}
         ) from exc
+    refreshed = await _initial_health_check(container, target)
     _audit(
         container,
         identity,
@@ -189,7 +221,7 @@ async def create_instance(
         result=AuditResult.SUCCESS,
         detail={"target_id": target["id"]},
     )
-    return _health_payload(container, target)
+    return _health_payload(container, refreshed)
 
 
 @router.patch("/instances/{target_id}")
@@ -226,6 +258,7 @@ async def update_instance(
     updated = container.repos.targets.update(target_id, **fields)
     if updated is None:
         raise OpsError(ErrorCode.NOT_FOUND, "实例不存在")
+    refreshed = await _initial_health_check(container, updated)
     _audit(
         container,
         identity,
@@ -237,7 +270,7 @@ async def update_instance(
         result=AuditResult.SUCCESS,
         detail={"target_id": target_id},
     )
-    return _health_payload(container, updated)
+    return _health_payload(container, refreshed)
 
 
 @router.delete("/instances/{target_id}")
@@ -267,6 +300,49 @@ async def delete_instance(
         detail={"deleted": deleted},
     )
     return {"ok": deleted}
+
+
+@router.post("/instances/check-all")
+async def check_all_instances(
+    request: Request,
+    container: AppContainer = Depends(get_container),
+    identity: AuthIdentity = Depends(require_perm(Permission.MUTATE_JOB, mutation=True)),
+) -> dict[str, Any]:
+    """Run one live health check for every enabled sqlfluff-service instance."""
+    poller = container.health_poller
+    if poller is None:
+        raise OpsError(ErrorCode.UPSTREAM_UNREACHABLE, "上游服务未配置")
+    result = AuditResult.FAILURE
+    detail: Any = None
+    try:
+        checks = await poller.check_all()
+        by_status: dict[str, int] = {}
+        for check in checks:
+            status = str(check.get("overall_status") or "unreachable")
+            by_status[status] = by_status.get(status, 0) + 1
+        result = AuditResult.SUCCESS
+        detail = {"checked": len(checks), "by_status": by_status}
+        return {
+            "items": checks,
+            "checked": len(checks),
+            "by_status": by_status,
+            "as_of": console_iso(utc_now()),
+        }
+    except OpsError as exc:
+        detail = {"code": exc.code.value, "message": exc.message}
+        raise
+    finally:
+        _audit(
+            container,
+            identity,
+            request,
+            action="instance.check-all",
+            target_ids=[],
+            params={},
+            before_state=None,
+            result=result,
+            detail=detail,
+        )
 
 
 @router.post("/instances/{target_id}/check")

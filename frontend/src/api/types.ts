@@ -150,6 +150,10 @@ export interface OpsMeta {
   mutations_enabled: boolean;
   playground_enabled: boolean;
   insecure_mode: boolean;
+  /** Mirrors the BFF `source_repo is not None` flag (dynamic datasource). */
+  source_configured: boolean;
+  source_available: boolean;
+  source_error: string | null;
   ui?: Record<string, unknown>;
 }
 
@@ -1174,4 +1178,144 @@ export interface InstanceUpdateRequest {
 export interface DemoResetResponse {
   ok: boolean;
   message?: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Dynamic datasources (§ datasources router)                          */
+/* ------------------------------------------------------------------ */
+
+/** Backend normalises `mariadb` to `mysql`; both are accepted on write. */
+export type DatasourceDbType = 'mysql' | 'sqlite';
+
+export type DatasourceLastStatus = 'ok' | 'error' | string;
+
+/** API-safe datasource view (`datasource_public`); never carries secrets. */
+export interface DatasourcePublic {
+  id: number;
+  name: string;
+  db_type: string;
+  host: string | null;
+  port: number | null;
+  username: string | null;
+  database_name: string | null;
+  has_password: boolean;
+  uses_raw_url: boolean;
+  masked_url: string | null;
+  is_active: boolean;
+  last_status: DatasourceLastStatus | null;
+  last_error: string | null;
+  last_tested_at: IsoDateTime | null;
+  created_at: IsoDateTime | null;
+  updated_at: IsoDateTime | null;
+}
+
+/** Runtime view of the currently active source (`active_status`). */
+export interface DatasourceActiveStatus {
+  configured: boolean;
+  available: boolean;
+  dialect: string;
+  error: string | null;
+  active_id: number | null;
+  active_name: string | null;
+}
+
+export interface DatasourcesResponse {
+  items: DatasourcePublic[];
+  active_status: DatasourceActiveStatus;
+}
+
+export interface DatasourceTestRequest {
+  datasource_id?: number | null;
+  db_type?: string | null;
+  host?: string | null;
+  port?: number | null;
+  username?: string | null;
+  password?: string | null;
+  database_name?: string | null;
+  raw_url?: string | null;
+}
+
+/**
+ * `POST /datasources/test` result. `ok=true` may still carry
+ * `missing_tables` when the schema is incomplete; `tables` values are row
+ * counts or `null` when the count query failed.
+ */
+export interface DatasourceTestResult {
+  ok: boolean;
+  dialect: string;
+  server_version: string | null;
+  duration_ms: number;
+  tables: Record<string, number | null>;
+  missing_tables: string[];
+  schema_ready: boolean;
+  message: string;
+  error: string | null;
+  datasource_id: number | null;
+}
+
+export interface DatasourceCreateRequest {
+  name: string;
+  db_type?: string;
+  host?: string | null;
+  port?: number;
+  username?: string | null;
+  password?: string | null;
+  database_name?: string | null;
+  raw_url?: string | null;
+  activate?: boolean;
+}
+
+export interface DatasourceUpdateRequest {
+  name?: string;
+  db_type?: string;
+  host?: string | null;
+  port?: number;
+  username?: string | null;
+  password?: string | null;
+  database_name?: string | null;
+  raw_url?: string | null;
+}
+
+export interface DatasourceReloadResult {
+  reloaded: boolean;
+  configured: boolean;
+  available: boolean;
+  dialect: string;
+  error: string | null;
+  /** Derived tables cleared by the identity change, keyed by table name. */
+  cleared: Record<string, number>;
+}
+
+export interface DatasourceMutationResponse {
+  item: DatasourcePublic;
+  active_status: DatasourceActiveStatus;
+  reload: DatasourceReloadResult | null;
+}
+
+export interface DatasourceDeleteResponse {
+  ok: boolean;
+  active_status: DatasourceActiveStatus;
+}
+
+/** Aggregated result of the header “全部巡检” action. */
+export interface InstanceCheckSummary {
+  target_id: number;
+  name: string;
+  overall_status: InstanceStatus;
+  http_status: number | null;
+  response_ms: number | null;
+  checked_at: IsoDateTime;
+  error: string | null;
+}
+
+export interface CheckAllInstancesResult {
+  checked: number;
+  failed: number;
+  /** Counts keyed by `healthy | warning | unhealthy | unreachable`. */
+  by_status: Record<string, number>;
+  /** Summary rows from `POST /instances/check-all` (no deep check payload). */
+  summaries: InstanceCheckSummary[];
+  /** Full health rows, only populated by the per-instance fallback path. */
+  results: InstanceHealth[];
+  errors: Array<{ target_id: number; message: string }>;
 }

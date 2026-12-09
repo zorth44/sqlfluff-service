@@ -37,7 +37,6 @@ export default function LoginPage() {
   const [pending, setPending] = useState(false);
 
   const authModeLabel = zh.auth.authModes[auth.authMode];
-  const insecure = auth.authMode === 'none' || Boolean(auth.meta?.insecure_mode);
 
   if (auth.status === 'loading') return <AuthLoading label={zh.common.loading} />;
   if (auth.status === 'authenticated') return <Navigate to={next} replace />;
@@ -116,20 +115,6 @@ export default function LoginPage() {
               <p className="mt-1.5 max-w-[32ch] text-[12px] leading-relaxed text-muted">
                 {zh.auth.subheading}
               </p>
-
-              {insecure && (
-                <div className="mt-4 flex items-start gap-2 rounded-[4px] border border-[color-mix(in_srgb,var(--warn)_36%,transparent)] bg-warn-soft px-2.5 py-2">
-                  <AlertCircle size={13} strokeWidth={1.8} className="mt-0.5 shrink-0 text-warn-ink" />
-                  <div>
-                    <div className="text-[11px] font-medium text-warn-ink">
-                      {zh.auth.insecureTitle}
-                    </div>
-                    <div className="mt-0.5 text-[10.5px] leading-relaxed text-warn-ink">
-                      {zh.auth.insecureBody}
-                    </div>
-                  </div>
-                </div>
-              )}
 
               <form className="mt-6 space-y-3.5" onSubmit={onSubmit} noValidate>
                 <Input

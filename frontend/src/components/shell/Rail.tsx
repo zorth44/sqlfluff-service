@@ -1,8 +1,8 @@
 import { NavLink, useNavigate } from 'react-router-dom';
-import { LogOut, X } from 'lucide-react';
+import { LogOut, PlugZap, X } from 'lucide-react';
 import { BrandMark } from './BrandMark';
 import { ThemeToggle } from './ThemeToggle';
-import { NAV_GROUPS } from './nav';
+import { NAV_GROUPS, filterNavGroups } from './nav';
 import { useAuth } from '@/auth/AuthProvider';
 import { zh } from '@/i18n/zh-CN';
 import { cn } from '@/lib/cn';
@@ -15,11 +15,9 @@ export interface RailProps {
 export function Rail({ onNavigate, onClose }: RailProps) {
   const auth = useAuth();
   const navigate = useNavigate();
+  const intranetMode = auth.authMode === 'none';
 
-  const groups = NAV_GROUPS.map((group) => ({
-    ...group,
-    items: group.items.filter((item) => auth.hasPermission(item.permission)),
-  })).filter((group) => group.items.length > 0);
+  const groups = filterNavGroups(NAV_GROUPS, auth.hasPermission, auth.authMode);
 
   const displayName = auth.user?.display_name || auth.user?.username || '—';
   const initials = displayName.slice(0, 2).toUpperCase();
@@ -126,29 +124,55 @@ export function Rail({ onNavigate, onClose }: RailProps) {
         )}
 
         <div className="flex items-center gap-2 rounded-[4px] border border-line bg-[color-mix(in_srgb,var(--panel-2)_50%,transparent)] px-2 py-2">
-          <span
-            aria-hidden="true"
-            className="mono flex size-6 shrink-0 items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--accent)_28%,transparent)] bg-accent-soft text-[10px] font-medium text-accent-ink"
-          >
-            {initials}
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[11.5px] font-medium leading-tight text-ink">
-              {displayName}
-            </div>
-            <div className="mono mt-0.5 truncate text-[10px] tracking-[0.04em] text-faint">
-              {roleLabel} · {auth.user?.role ?? '—'}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => void onLogout()}
-            title={zh.auth.logout}
-            aria-label={zh.auth.logout}
-            className="inline-flex size-6 shrink-0 items-center justify-center rounded-[3px] text-faint transition-colors duration-[140ms] hover:bg-panel2 hover:text-ink"
-          >
-            <LogOut size={13} strokeWidth={1.8} />
-          </button>
+          {intranetMode ? (
+            <>
+              <span
+                aria-hidden="true"
+                className="flex size-6 shrink-0 items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--accent)_30%,transparent)] bg-accent-soft text-accent-ink"
+              >
+                <PlugZap size={11} strokeWidth={1.9} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[11.5px] font-medium leading-tight text-ink">
+                  {zh.auth.intranetMode}
+                </div>
+                <div className="mono mt-0.5 truncate text-[10px] tracking-[0.04em] text-faint">
+                  {roleLabel} · {zh.auth.intranetHint}
+                </div>
+              </div>
+              <span
+                className="size-1.5 shrink-0 rounded-full bg-ok"
+                title={zh.auth.intranetHint}
+                aria-label={zh.auth.intranetHint}
+              />
+            </>
+          ) : (
+            <>
+              <span
+                aria-hidden="true"
+                className="mono flex size-6 shrink-0 items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--accent)_28%,transparent)] bg-accent-soft text-[10px] font-medium text-accent-ink"
+              >
+                {initials}
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[11.5px] font-medium leading-tight text-ink">
+                  {displayName}
+                </div>
+                <div className="mono mt-0.5 truncate text-[10px] tracking-[0.04em] text-faint">
+                  {roleLabel} · {auth.user?.role ?? '—'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void onLogout()}
+                title={zh.auth.logout}
+                aria-label={zh.auth.logout}
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-[3px] text-faint transition-colors duration-[140ms] hover:bg-panel2 hover:text-ink"
+              >
+                <LogOut size={13} strokeWidth={1.8} />
+              </button>
+            </>
+          )}
         </div>
 
         <div className="mono flex items-center justify-between px-1 text-[10px] text-faint">

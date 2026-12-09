@@ -20,7 +20,7 @@ from sqlalchemy.engine import Engine, make_url
 
 from ..clock import utc_now_iso
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 DDL_PATH = Path(__file__).with_name("ddl.sql")
 
 _CREATE_RE = re.compile(

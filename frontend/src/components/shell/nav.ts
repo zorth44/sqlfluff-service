@@ -3,12 +3,15 @@ import {
   Activity,
   AlertTriangle,
   ChartLine,
+  DatabaseZap,
   GitCompareArrows,
   HeartPulse,
   Layers,
   ListChecks,
   ListTree,
   MonitorPlay,
+  PlugZap,
+  ScanSearch,
   ScrollText,
   ShieldCheck,
   SlidersHorizontal,
@@ -16,7 +19,7 @@ import {
   Users,
 } from 'lucide-react';
 import { zh } from '@/i18n/zh-CN';
-import type { Permission } from '@/api/types';
+import type { AuthMode, Permission } from '@/api/types';
 
 export interface NavItem {
   key: string;
@@ -25,6 +28,8 @@ export interface NavItem {
   icon: LucideIcon;
   permission: Permission;
   end?: boolean;
+  /** Account management is meaningless when `auth_mode=none`. */
+  hideInIntranet?: boolean;
 }
 
 export interface NavGroup {
@@ -79,6 +84,16 @@ export const NAV_GROUPS: NavGroup[] = [
     en: zh.nav.groups.tools.en,
     items: [
       { key: 'playground', label: zh.nav.playground, to: '/tools/playground', icon: SquareTerminal, permission: 'tools.playground' },
+      { key: 'explorer', label: zh.nav.explorer, to: '/tools/explorer', icon: ScanSearch, permission: 'read.core' },
+    ],
+  },
+  {
+    key: 'integration',
+    label: zh.nav.groups.integration.label,
+    en: zh.nav.groups.integration.en,
+    items: [
+      { key: 'datasources', label: zh.nav.datasources, to: '/settings/datasources', icon: DatabaseZap, permission: 'read.core' },
+      { key: 'services', label: zh.nav.services, to: '/services', icon: PlugZap, permission: 'read.core' },
     ],
   },
   {
@@ -87,8 +102,30 @@ export const NAV_GROUPS: NavGroup[] = [
     en: zh.nav.groups.admin.en,
     items: [
       { key: 'audit', label: zh.nav.audit, to: '/trust/audit', icon: ScrollText, permission: 'admin.audit' },
-      { key: 'users', label: zh.nav.users, to: '/settings/users', icon: Users, permission: 'admin.users' },
+      { key: 'users', label: zh.nav.users, to: '/settings/users', icon: Users, permission: 'admin.users', hideInIntranet: true },
       { key: 'thresholds', label: zh.nav.thresholds, to: '/settings/thresholds', icon: SlidersHorizontal, permission: 'admin.settings' },
     ],
   },
 ];
+
+/**
+ * Permission + auth-mode projection of the rail. Shared by the Rail and the
+ * command palette so both hide `用户管理` when the console runs with
+ * `auth_mode=none` (zero-login intranet mode).
+ */
+export function filterNavGroups(
+  groups: NavGroup[],
+  hasPermission: (permission: Permission) => boolean,
+  authMode: AuthMode,
+): NavGroup[] {
+  return groups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) =>
+          hasPermission(item.permission) &&
+          !(authMode === 'none' && item.hideInIntranet),
+      ),
+    }))
+    .filter((group) => group.items.length > 0);
+}

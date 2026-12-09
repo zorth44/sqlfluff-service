@@ -204,7 +204,10 @@ class DemoServiceClient(ServiceClient):
         workers = self._worker_payload()
         warning = state == "warning"
         unhealthy = state == "unhealthy"
-        database = self._check("healthy", "数据库连接正常")
+        database = self._check(
+            "unhealthy" if unhealthy else "healthy",
+            "数据库连接失败" if unhealthy else "数据库连接正常",
+        )
         workers_check = self._check(
             "warning" if warning else "healthy",
             f"{len(workers)} active worker(s)",
@@ -241,22 +244,12 @@ class DemoServiceClient(ServiceClient):
                 memory_available_gb=9.8,
             )
         )
-        configuration = (
-            self._check(
-                "unhealthy",
-                "Missing required configurations: ['DATABASE_URL']",
-                environment="demo",
-                debug_mode=False,
-                log_level="INFO",
-            )
-            if unhealthy
-            else self._check(
-                "healthy",
-                "Application configuration check",
-                environment="demo",
-                debug_mode=False,
-                log_level="INFO",
-            )
+        configuration = self._check(
+            "healthy",
+            "Application configuration check",
+            environment="demo",
+            debug_mode=False,
+            log_level="INFO",
         )
         overall = (
             HealthStatus.WARNING.value

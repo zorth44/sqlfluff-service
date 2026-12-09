@@ -30,6 +30,10 @@ from .logging import configure_logging
 from .services.audit_service import AuditService
 from .services.auth_service import AuthService
 from .services.bootstrap import BootstrapContext, bootstrap, shutdown
+from .services.datasource_service import DatasourceService
+from .services.explorer_service import ExplorerService
+from .services.poller import TICK_BUSY
+from .services.service_hub_service import ServiceHubService
 from .source.budget import SourceError
 
 logger = logging.getLogger(__name__)
@@ -63,6 +67,11 @@ def _build_container(
         integrity_service=context.integrity_service,
         retention_service=context.retention_service,
         demo_service=context.demo_service,
+        datasource_service=DatasourceService(settings, context.repos),
+        explorer_service=ExplorerService(context.repos),
+        service_hub_service=ServiceHubService(settings, context.repos),
+        source_datasource_id=context.source_datasource_id,
+        source_fingerprint=context.source_fingerprint,
         degraded_state=degraded_state,
         startup=dict(context.startup),
     )
@@ -79,11 +88,19 @@ async def _poller_loop(container: AppContainer) -> None:
         try:
             stats = await poller.run_once()
             error = stats.get("error")
-            container.source_available = container.source_repo is not None and error is None
-            container.source_error = str(error) if error else None
-            container.degraded_state.set(
-                container.source_repo is None or error is not None
-            )
+            if error == TICK_BUSY:
+                # Another pass (backfill/manual refresh) owns the tick lock.
+                await asyncio.sleep(container.settings.poll_interval_seconds)
+                continue
+            if container.source_repo is None:
+                # Keep a specific activation/build error instead of replacing
+                # it with the generic "not configured" poll message.
+                container.source_available = False
+                container.degraded_state.set(True)
+            else:
+                container.source_available = error is None
+                container.source_error = str(error) if error else None
+                container.degraded_state.set(error is not None)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -114,6 +131,10 @@ async def _rollup_loop(container: AppContainer) -> None:
 
 async def _retention_loop(container: AppContainer) -> None:
     await container.retention_service.run_forever()
+
+
+async def _service_probe_loop(container: AppContainer) -> None:
+    await container.service_hub_service.run_forever()
 
 
 async def _session_gc_loop(container: AppContainer) -> None:
@@ -198,6 +219,7 @@ def _start_background_tasks(container: AppContainer) -> list[asyncio.Task[Any]]:
         asyncio.create_task(_worker_snapshot_loop(container), name="ops-worker-snapshot"),
         asyncio.create_task(_rollup_loop(container), name="ops-rollup"),
         asyncio.create_task(_retention_loop(container), name="ops-retention"),
+        asyncio.create_task(_service_probe_loop(container), name="ops-service-probe"),
         asyncio.create_task(_session_gc_loop(container), name="ops-session-gc"),
     ]
     if container.health_poller is not None:
@@ -241,6 +263,11 @@ def _make_lifespan(
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            with contextlib.suppress(Exception):
+                await container.datasource_service.aclose()
+            with contextlib.suppress(Exception):
+                if container.source_engine is not None:
+                    container.source_engine.dispose()
             with contextlib.suppress(Exception):
                 await shutdown(context)
             with contextlib.suppress(Exception):

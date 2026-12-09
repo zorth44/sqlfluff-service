@@ -303,8 +303,7 @@ class AuthService:
             return self.authenticate_session(session_token)
         if mode is AuthMode.PROXY:
             return self.login_proxy(proxy_username)
-        if not self._settings.allow_insecure:
-            raise OpsError(ErrorCode.FORBIDDEN)
+        # ``none`` is the zero-login offline-intranet mode.
         return synthetic_admin()
 
     def validate_request_csrf(

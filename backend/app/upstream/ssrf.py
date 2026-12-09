@@ -112,6 +112,29 @@ def _normalize_hostname(hostname: str) -> str:
     return hostname.strip().lower().rstrip(".")
 
 
+_BASE_URL_SUFFIXES = ("/api/v1/health", "/api/v1")
+
+
+def normalize_base_url(base_url: str) -> str:
+    """Normalize a pasted base URL for the instance form.
+
+    Strips whitespace and trailing slashes and removes an accidentally pasted
+    ``/api/v1`` or ``/api/v1/health`` suffix, so
+    ``" http://10.1.2.3:8000/api/v1/health/ "`` becomes
+    ``"http://10.1.2.3:8000"``.
+    """
+    text = str(base_url or "").strip()
+    if not text:
+        return text
+    text = text.rstrip("/")
+    lowered = text.lower()
+    for suffix in _BASE_URL_SUFFIXES:
+        if lowered.endswith(suffix):
+            text = text[: -len(suffix)].rstrip("/")
+            break
+    return text
+
+
 def _parse_ip(value: str) -> IPAddress | None:
     try:
         return ipaddress.ip_address(value)
@@ -129,9 +152,10 @@ def _is_always_blocked(ip: IPAddress) -> bool:
     canonical = _canonical_ip(ip)
     if canonical in _METADATA_ADDRESSES:
         return True
+    # Link-local ranges are allowed for private/intranet targets; only the
+    # cloud metadata endpoints above are unconditionally blocked.
     return bool(
-        canonical.is_link_local
-        or canonical.is_multicast
+        canonical.is_multicast
         or canonical.is_unspecified
         or canonical.is_reserved
     )
@@ -139,7 +163,7 @@ def _is_always_blocked(ip: IPAddress) -> bool:
 
 def _is_private_like(ip: IPAddress) -> bool:
     canonical = _canonical_ip(ip)
-    if canonical.is_private or canonical.is_loopback:
+    if canonical.is_private or canonical.is_loopback or canonical.is_link_local:
         return True
     return isinstance(canonical, ipaddress.IPv4Address) and canonical in _SHARED_ADDRESS_SPACE
 
@@ -176,8 +200,9 @@ def validate_target_url(
     resolver: Resolver | None = None,
 ) -> PinnedTarget:
     """Validate ``base_url`` and return a DNS-pinned connection target."""
+    normalized_url = normalize_base_url(base_url)
     try:
-        parts = urlsplit(base_url.strip())
+        parts = urlsplit(normalized_url)
     except ValueError as exc:
         raise SSRFError(f"invalid target URL: {exc}") from exc
 
@@ -214,6 +239,18 @@ def validate_target_url(
         try:
             resolved = list(resolve(hostname, port))
         except (socket.gaierror, UnicodeError, OSError) as exc:
+            if policy.allow_private and (
+                not policy.has_allowlist or allowlisted_host
+            ):
+                # Offline intranet: connect directly and let the OS resolve
+                # hosts-file/container names at connection time.
+                return PinnedTarget(
+                    scheme=scheme,
+                    hostname=hostname,
+                    port=port,
+                    resolved_ip=hostname,
+                    base_url=normalized_url,
+                )
             raise SSRFError(f"target hostname did not resolve: {hostname}") from exc
         addresses = []
         for value in resolved:
@@ -246,7 +283,7 @@ def validate_target_url(
         hostname=hostname,
         port=port,
         resolved_ip=str(pinned),
-        base_url=base_url.strip(),
+        base_url=normalized_url,
     )
 
 
@@ -263,5 +300,6 @@ __all__ = [
     "SSRFError",
     "TargetPolicy",
     "hostname_allowed",
+    "normalize_base_url",
     "validate_target_url",
 ]

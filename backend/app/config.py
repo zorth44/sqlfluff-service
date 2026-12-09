@@ -91,9 +91,11 @@ class Settings(BaseSettings):
     backfill_active_hours: str = "01:00-06:00"
 
     # --- auth ------------------------------------------------------------
-    auth_mode: AuthMode = AuthMode.LOCAL
+    # Offline intranet default: zero-login direct access.  Set
+    # OPS_AUTH_MODE=local or proxy explicitly to require authentication.
+    auth_mode: AuthMode = AuthMode.NONE
     allow_insecure: bool = False
-    cookie_secure: bool = True
+    cookie_secure: bool = False
     session_ttl_hours: int = Field(default=12, ge=1)
     session_idle_minutes: int = Field(default=60, ge=1)
     proxy_header: str = "X-Auth-Request-User"
@@ -138,8 +140,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_auth_mode(self) -> Settings:
-        if self.auth_mode is AuthMode.NONE and not self.allow_insecure:
-            raise ValueError("OPS_AUTH_MODE=none requires OPS_ALLOW_INSECURE=true")
+        # ``OPS_AUTH_MODE=none`` is the offline-intranet default and boots
+        # without extra flags.  Proxy mode still requires trusted CIDRs.
         if self.auth_mode is AuthMode.PROXY and not self.proxy_trusted_cidrs.strip():
             raise ValueError(
                 "OPS_AUTH_MODE=proxy requires OPS_PROXY_TRUSTED_CIDRS to be configured"

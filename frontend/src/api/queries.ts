@@ -27,9 +27,17 @@ import type {
   AuditVerifyResponse,
   CancelJobRequest,
   CancelJobResult,
+  CheckAllInstancesResult,
   ClockInfo,
   CreateUserRequest,
   CursorEnvelope,
+  DatasourceCreateRequest,
+  DatasourceDeleteResponse,
+  DatasourceMutationResponse,
+  DatasourceTestRequest,
+  DatasourceTestResult,
+  DatasourceUpdateRequest,
+  DatasourcesResponse,
   DemoResetResponse,
   DiagnosticsQuery,
   DiffResponse,
@@ -37,6 +45,7 @@ import type {
   FailureItem,
   FailureSummary,
   InstanceCreateRequest,
+  InstanceCheckSummary,
   InstanceHealth,
   InstanceHistoryResponse,
   InstanceUpdateRequest,
@@ -768,11 +777,49 @@ function invalidateInstances(queryClient: QueryClient): void {
   void queryClient.invalidateQueries({ queryKey: ['pulse'] });
 }
 
+/**
+ * Drop the live health payload straight into the cache so a create/edit/
+ * single-check is visible before the background refetch resolves.
+ */
+function seedInstanceHealth(queryClient: QueryClient, health: InstanceHealth): void {
+  queryClient.setQueryData<InstanceHealth>(
+    queryKeys.instances.detail(health.target_id),
+    health,
+  );
+  queryClient.setQueryData<InstancesResponse>(queryKeys.instances.list, (previous) => {
+    if (!previous) return previous;
+    const exists = previous.items.some((item) => item.target_id === health.target_id);
+    return {
+      ...previous,
+      items: exists
+        ? previous.items.map((item) =>
+            item.target_id === health.target_id ? health : item,
+          )
+        : [...previous.items, health],
+    };
+  });
+}
+
+function dropInstanceFromCache(queryClient: QueryClient, targetId: number): void {
+  queryClient.setQueryData<InstancesResponse>(queryKeys.instances.list, (previous) =>
+    previous
+      ? {
+          ...previous,
+          items: previous.items.filter((item) => item.target_id !== targetId),
+        }
+      : previous,
+  );
+  queryClient.removeQueries({ queryKey: queryKeys.instances.detail(targetId) });
+}
+
 export function useCreateInstance() {
   const queryClient = useQueryClient();
   return useMutation<InstanceHealth, OpsApiError, InstanceCreateRequest>({
     mutationFn: (body) => apiPost<InstanceHealth>('/instances', body),
-    onSuccess: () => invalidateInstances(queryClient),
+    onSuccess: (health) => {
+      seedInstanceHealth(queryClient, health);
+      invalidateInstances(queryClient);
+    },
   });
 }
 
@@ -785,7 +832,10 @@ export function useUpdateInstance() {
   const queryClient = useQueryClient();
   return useMutation<InstanceHealth, OpsApiError, UpdateInstanceVariables>({
     mutationFn: ({ id, body }) => apiPatch<InstanceHealth>(`/instances/${id}`, body),
-    onSuccess: () => invalidateInstances(queryClient),
+    onSuccess: (health) => {
+      seedInstanceHealth(queryClient, health);
+      invalidateInstances(queryClient);
+    },
   });
 }
 
@@ -793,7 +843,10 @@ export function useDeleteInstance() {
   const queryClient = useQueryClient();
   return useMutation<{ ok: boolean }, OpsApiError, number>({
     mutationFn: (id) => apiDelete<{ ok: boolean }>(`/instances/${id}`),
-    onSuccess: () => invalidateInstances(queryClient),
+    onSuccess: (_result, id) => {
+      dropInstanceFromCache(queryClient, id);
+      invalidateInstances(queryClient);
+    },
   });
 }
 
@@ -801,7 +854,192 @@ export function useCheckInstance() {
   const queryClient = useQueryClient();
   return useMutation<InstanceHealth, OpsApiError, number>({
     mutationFn: (id) => apiPost<InstanceHealth>(`/instances/${id}/check`),
-    onSuccess: () => invalidateInstances(queryClient),
+    onSuccess: (health) => {
+      seedInstanceHealth(queryClient, health);
+      invalidateInstances(queryClient);
+    },
+  });
+}
+
+export interface CheckAllInstancesVariables {
+  targetIds: number[];
+}
+
+interface BulkCheckResponse {
+  items?: InstanceCheckSummary[];
+  checked?: number;
+  by_status?: Record<string, number>;
+  as_of?: string;
+}
+
+function countByStatus(
+  items: Array<{ overall_status?: string | null }>,
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const item of items) {
+    const status = item.overall_status ?? 'unreachable';
+    counts[status] = (counts[status] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/** Merge bulk summary rows into the cached list so badges flip immediately. */
+function applyInstanceSummaries(
+  queryClient: QueryClient,
+  summaries: InstanceCheckSummary[],
+): void {
+  if (summaries.length === 0) return;
+  const byId = new Map(summaries.map((summary) => [summary.target_id, summary]));
+  queryClient.setQueryData<InstancesResponse>(queryKeys.instances.list, (previous) => {
+    if (!previous) return previous;
+    return {
+      ...previous,
+      items: previous.items.map((item) => {
+        const summary = byId.get(item.target_id);
+        if (!summary) return item;
+        return {
+          ...item,
+          overall_status: summary.overall_status,
+          http_status: summary.http_status,
+          response_ms: summary.response_ms,
+          checked_at: summary.checked_at,
+          error: summary.error,
+          reachable: summary.overall_status !== 'unreachable',
+        };
+      }),
+    };
+  });
+}
+
+/**
+ * “全部巡检”. Prefers `POST /instances/check-all`; when the BFF does not
+ * expose it (404/405/422) it falls back to checking every enabled instance in
+ * parallel and reports partial failures instead of throwing.
+ */
+export function useCheckAllInstances() {
+  const queryClient = useQueryClient();
+  return useMutation<CheckAllInstancesResult, OpsApiError, CheckAllInstancesVariables>({
+    mutationFn: async ({ targetIds }) => {
+      try {
+        const bulk = await apiPost<BulkCheckResponse>('/instances/check-all');
+        if (bulk && Array.isArray(bulk.items)) {
+          return {
+            checked:
+              typeof bulk.checked === 'number' ? bulk.checked : bulk.items.length,
+            failed: 0,
+            by_status: bulk.by_status ?? countByStatus(bulk.items),
+            summaries: bulk.items,
+            results: [],
+            errors: [],
+          };
+        }
+      } catch (error) {
+        const missingEndpoint =
+          error instanceof OpsApiError &&
+          (error.status === 404 || error.status === 405 || error.status === 422);
+        if (!missingEndpoint) throw error;
+      }
+
+      const settled = await Promise.allSettled(
+        targetIds.map((id) => apiPost<InstanceHealth>(`/instances/${id}/check`)),
+      );
+      const results: InstanceHealth[] = [];
+      const errors: Array<{ target_id: number; message: string }> = [];
+      settled.forEach((outcome, index) => {
+        if (outcome.status === 'fulfilled') {
+          results.push(outcome.value);
+        } else {
+          const reason = outcome.reason;
+          errors.push({
+            target_id: targetIds[index],
+            message: reason instanceof Error ? reason.message : String(reason),
+          });
+        }
+      });
+      return {
+        checked: results.length,
+        failed: errors.length,
+        by_status: countByStatus(results),
+        summaries: [],
+        results,
+        errors,
+      };
+    },
+    onSuccess: (summary) => {
+      applyInstanceSummaries(queryClient, summary.summaries);
+      for (const health of summary.results) {
+        seedInstanceHealth(queryClient, health);
+      }
+      invalidateInstances(queryClient);
+    },
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Dynamic datasources                                                 */
+/* ------------------------------------------------------------------ */
+
+function invalidateDatasources(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries({ queryKey: ['datasources'] });
+  // A hot swap replaces the active source: every read-model query is stale.
+  void queryClient.invalidateQueries();
+}
+
+export function useDatasources(options: OpsQueryOptions = {}) {
+  return useOpsQuery<DatasourcesResponse>(
+    queryKeys.datasources.list,
+    '/datasources',
+    undefined,
+    { tier: 'T1', ...options },
+  );
+}
+
+export function useTestDatasource() {
+  const queryClient = useQueryClient();
+  return useMutation<DatasourceTestResult, OpsApiError, DatasourceTestRequest>({
+    mutationFn: (body) => apiPost<DatasourceTestResult>('/datasources/test', body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['datasources'] });
+    },
+  });
+}
+
+export function useCreateDatasource() {
+  const queryClient = useQueryClient();
+  return useMutation<DatasourceMutationResponse, OpsApiError, DatasourceCreateRequest>({
+    mutationFn: (body) => apiPost<DatasourceMutationResponse>('/datasources', body),
+    onSuccess: () => invalidateDatasources(queryClient),
+  });
+}
+
+export interface UpdateDatasourceVariables {
+  id: number;
+  body: DatasourceUpdateRequest;
+}
+
+export function useUpdateDatasource() {
+  const queryClient = useQueryClient();
+  return useMutation<DatasourceMutationResponse, OpsApiError, UpdateDatasourceVariables>({
+    mutationFn: ({ id, body }) =>
+      apiPatch<DatasourceMutationResponse>(`/datasources/${id}`, body),
+    onSuccess: () => invalidateDatasources(queryClient),
+  });
+}
+
+export function useDeleteDatasource() {
+  const queryClient = useQueryClient();
+  return useMutation<DatasourceDeleteResponse, OpsApiError, number>({
+    mutationFn: (id) => apiDelete<DatasourceDeleteResponse>(`/datasources/${id}`),
+    onSuccess: () => invalidateDatasources(queryClient),
+  });
+}
+
+export function useActivateDatasource() {
+  const queryClient = useQueryClient();
+  return useMutation<DatasourceMutationResponse, OpsApiError, number>({
+    mutationFn: (id) =>
+      apiPost<DatasourceMutationResponse>(`/datasources/${id}/activate`),
+    onSuccess: () => invalidateDatasources(queryClient),
   });
 }
 

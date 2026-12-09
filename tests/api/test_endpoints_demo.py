@@ -173,10 +173,20 @@ def test_instances_crud_and_check(
     created = admin.post(
         f"{API}/instances",
         headers=admin_headers,
-        json={"name": name, "base_url": "http://127.0.0.1:8123", "enabled": True},
+        json={
+            "name": name,
+            "base_url": " http://127.0.0.1:8123/api/v1/health/ ",
+            "enabled": True,
+        },
     )
     assert created.status_code == 200
-    target_id = created.json()["target_id"]
+    created_body = created.json()
+    # Pasted health URLs are normalized to their origin...
+    assert created_body["base_url"] == "http://127.0.0.1:8123"
+    # ...and creation runs a live health check so the user sees live status.
+    assert created_body["overall_status"] in {"healthy", "warning"}
+    assert created_body["checked_at"]
+    target_id = created_body["target_id"]
     try:
         patched = admin.patch(
             f"{API}/instances/{target_id}",
@@ -186,6 +196,16 @@ def test_instances_crud_and_check(
         assert patched.status_code == 200
         assert patched.json()["enabled"] is False
         assert admin.get(f"{API}/instances/{target_id}").status_code == 200
+        # Re-enabling triggers an immediate live health check before returning.
+        reenabled = admin.patch(
+            f"{API}/instances/{target_id}",
+            headers=admin_headers,
+            json={"enabled": True},
+        )
+        assert reenabled.status_code == 200
+        assert reenabled.json()["enabled"] is True
+        assert reenabled.json()["overall_status"] in {"healthy", "warning"}
+        assert reenabled.json()["checked_at"] != created_body["checked_at"]
     finally:
         deleted = admin.delete(f"{API}/instances/{target_id}", headers=admin_headers)
         assert deleted.status_code == 200 and deleted.json()["ok"] is True

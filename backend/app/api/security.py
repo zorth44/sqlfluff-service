@@ -237,13 +237,19 @@ def validate_csrf(
     cookie_value: str | None,
     session_csrf: str | None = None,
 ) -> None:
-    """Double-submit check; local mode also checks the session row token."""
-    if not constant_time_compare(header_value, cookie_value):
-        raise OpsError(ErrorCode.CSRF_INVALID)
+    """Double-submit check; local mode also checks the session row token.
+
+    ``none`` mode is a trusted offline-intranet mode, so CSRF is skipped
+    entirely instead of requiring a cookie/header pair from direct API calls.
+    """
     try:
         mode = AuthMode(auth_mode)
     except ValueError:
         mode = AuthMode.LOCAL
+    if mode is AuthMode.NONE:
+        return
+    if not constant_time_compare(header_value, cookie_value):
+        raise OpsError(ErrorCode.CSRF_INVALID)
     if mode is AuthMode.LOCAL and not constant_time_compare(header_value, session_csrf):
         raise OpsError(ErrorCode.CSRF_INVALID)
 

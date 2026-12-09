@@ -34,8 +34,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["auth"])
 
-_INSECURE_WARNING = "无认证模式已启用，所有操作以管理员身份执行，请勿在生产环境使用。"
-
 
 class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -73,13 +71,12 @@ def _session_payload(
     identity: AuthIdentity,
     csrf_token: str,
 ) -> dict[str, Any]:
-    auth_mode = identity.auth_mode.value
-    warning = _INSECURE_WARNING if auth_mode == "none" else None
+    # ``none`` is the intended zero-login intranet mode; no scary warning.
     return {
         "user": _user_payload(container, identity),
         "csrf_token": csrf_token,
-        "auth_mode": auth_mode,
-        "warning": warning,
+        "auth_mode": identity.auth_mode.value,
+        "warning": None,
         "permissions": permissions_for(identity),
     }
 

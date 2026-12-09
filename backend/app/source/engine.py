@@ -122,6 +122,13 @@ def create_source_engine_gracefully(settings: Settings) -> SourceEngineInfo:
             available=False,
             error="source database is not configured",
         )
+    return create_source_engine_from_url_gracefully(url, settings)
+
+
+def create_source_engine_from_url_gracefully(
+    url: str, settings: Settings
+) -> SourceEngineInfo:
+    """Build + probe an explicit source URL (datasource hot-swap/bootstrap)."""
     try:
         engine = create_source_engine(url, settings)
     except Exception as exc:
@@ -129,7 +136,7 @@ def create_source_engine_gracefully(settings: Settings) -> SourceEngineInfo:
         logger.error("source_engine_build_failed", extra={"error": message})
         return SourceEngineInfo(
             engine=None,
-            dialect=dialect_name(url),
+            dialect=_safe_dialect(url),
             url_present=True,
             available=False,
             error=message,
@@ -142,6 +149,13 @@ def create_source_engine_gracefully(settings: Settings) -> SourceEngineInfo:
         available=available,
         error=error,
     )
+
+
+def _safe_dialect(url: str) -> str:
+    try:
+        return dialect_name(url)
+    except Exception:  # pragma: no cover - malformed URL
+        return DIALECT_NONE
 
 
 def dispose_source_engine(engine: Engine | None) -> None:
@@ -188,6 +202,7 @@ def create_writable_sqlite_engine(url: str, *, echo: bool = False) -> Engine:
 __all__ = [
     "SourceEngineInfo",
     "create_source_engine",
+    "create_source_engine_from_url_gracefully",
     "create_source_engine_gracefully",
     "create_writable_sqlite_engine",
     "dispose_source_engine",
