@@ -53,9 +53,10 @@ frontend/e2e
 secrets
 
 # Local data / databases / backups
-data
+/data
 .dev-data
-backups
+/backups
+/dist-release
 **/*.db
 **/*.db-wal
 **/*.db-shm

@@ -50,9 +50,9 @@ deploy/.env
 secrets/
 
 # Local data, SQLite databases, backups
-data/
+/data/
 .dev-data/
-backups/
+/backups/
 *.db
 *.db-wal
 *.db-shm
@@ -68,12 +68,13 @@ deploy/offline/wheelhouse/*
 *.tar.gz
 *.tgz
 *.zip
-dist/
-release/
+/dist/
+/dist-release/
+/release/
 
 # Logs
 *.log
-logs/
+/logs/
 
 # OS / editors
 .DS_Store
