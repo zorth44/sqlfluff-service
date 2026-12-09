@@ -1,0 +1,199 @@
+name: Release ARM64 Offline Docker Bundle
+
+on:
+  push:
+    tags:
+      - "ops-console-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. ops-console-v1.0.0)"
+        required: true
+        default: "ops-console-v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-arm64:
+    name: Build, Smoke-Test & Release linux/arm64 Offline Package
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "image=sqlfluff-ops-console:${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Host architecture: $(uname -m)"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build native linux/arm64 Docker image
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            --load \
+            -f deploy/Dockerfile \
+            --target runtime \
+            --label "org.opencontainers.image.version=${{ steps.meta.outputs.tag }}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "${{ steps.meta.outputs.image }}" \
+            -t "sqlfluff-ops-console:latest" \
+            .
+
+      - name: Verify image architecture is linux/arm64
+        run: |
+          PLATFORM="$(docker image inspect "${{ steps.meta.outputs.image }}" --format '{{.Os}}/{{.Architecture}}')"
+          SIZE_MB="$(docker image inspect "${{ steps.meta.outputs.image }}" --format '{{.Size}}' | awk '{printf "%.1f", $1/1048576}')"
+          echo "Built image platform: ${PLATFORM} (${SIZE_MB} MB uncompressed)"
+          test "${PLATFORM}" = "linux/arm64"
+
+      - name: Smoke-test linux/arm64 container in Demo Mode
+        run: |
+          set -euo pipefail
+          docker run -d \
+            --name ops-console-smoke \
+            --read-only \
+            --tmpfs /tmp:rw,nodev,nosuid,noexec,size=64m,mode=1777 \
+            --tmpfs /data:rw,nodev,nosuid,noexec,size=256m,uid=10001,gid=10001 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -p 127.0.0.1:18080:8080 \
+            -e OPS_DEMO_MODE=true \
+            -e OPS_DEMO_SEED=true \
+            -e OPS_COOKIE_SECURE=false \
+            -e OPS_AUTH_MODE=local \
+            -e OPS_MUTATIONS_ENABLED=true \
+            -e OPS_BOOTSTRAP_ADMIN_USER=admin \
+            -e OPS_BOOTSTRAP_ADMIN_PASSWORD=demo-admin-123 \
+            -e OPS_DATA_DIR=/data \
+            "${{ steps.meta.outputs.image }}"
+
+          trap 'docker logs ops-console-smoke || true; docker rm -f ops-console-smoke || true' EXIT
+
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:18080/ops-api/v1/readyz >/dev/null 2>&1; then
+              echo "Container ready after ${i}s"
+              break
+            fi
+            if [ "${i}" = "45" ]; then
+              echo "Container failed to become ready in 45s" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+
+          echo "==> /ops-api/v1/healthz:"
+          curl -fsS http://127.0.0.1:18080/ops-api/v1/healthz
+          echo ""
+          echo "==> /ops-api/v1/readyz:"
+          curl -fsS http://127.0.0.1:18080/ops-api/v1/readyz
+          echo ""
+          echo "==> /ops-api/v1/meta:"
+          META="$(curl -fsS http://127.0.0.1:18080/ops-api/v1/meta)"
+          echo "${META}"
+          echo "${META}" | grep -q '"demo_mode":true'
+          echo "==> SPA index.html check:"
+          curl -fsS http://127.0.0.1:18080/ | grep -qi '<!doctype html>'
+          echo "ARM64 container smoke test PASSED!"
+
+      - name: Export compressed ARM64 Docker image and offline bundle
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          IMAGE="${{ steps.meta.outputs.image }}"
+          OUT_DIR="dist-release"
+          BUNDLE_NAME="sqlfluff-ops-console-${TAG}-arm64-offline"
+          IMAGE_TAR="sqlfluff-ops-console-${TAG}-linux-arm64.tar.gz"
+          BUNDLE_TAR="${BUNDLE_NAME}.tar.gz"
+
+          mkdir -p "${OUT_DIR}/${BUNDLE_NAME}/deploy/nginx" "${OUT_DIR}/${BUNDLE_NAME}/scripts"
+
+          echo "==> Exporting Docker image to ${OUT_DIR}/${IMAGE_TAR}..."
+          docker save "${IMAGE}" | gzip -9 > "${OUT_DIR}/${IMAGE_TAR}"
+
+          cp "${OUT_DIR}/${IMAGE_TAR}" "${OUT_DIR}/${BUNDLE_NAME}/"
+          cp deploy/docker-compose.yml deploy/docker-compose.demo.yml deploy/.env.example "${OUT_DIR}/${BUNDLE_NAME}/deploy/"
+          cp deploy/nginx/ops-console.conf.sample "${OUT_DIR}/${BUNDLE_NAME}/deploy/nginx/"
+          cp scripts/create-admin.sh scripts/backup.sh scripts/restore.sh "${OUT_DIR}/${BUNDLE_NAME}/scripts/"
+          cp deploy/offline/install-offline.sh "${OUT_DIR}/${BUNDLE_NAME}/install-offline.sh"
+          cp README.md "${OUT_DIR}/${BUNDLE_NAME}/README.md"
+          chmod +x "${OUT_DIR}/${BUNDLE_NAME}/install-offline.sh" "${OUT_DIR}/${BUNDLE_NAME}/scripts/"*.sh
+
+          (cd "${OUT_DIR}/${BUNDLE_NAME}" && sha256sum "${IMAGE_TAR}" > SHA256SUMS)
+
+          echo "==> Packaging turnkey offline bundle ${OUT_DIR}/${BUNDLE_TAR}..."
+          tar -czf "${OUT_DIR}/${BUNDLE_TAR}" -C "${OUT_DIR}" "${BUNDLE_NAME}"
+
+          (cd "${OUT_DIR}" && sha256sum "${IMAGE_TAR}" "${BUNDLE_TAR}" > SHA256SUMS)
+          ls -lh "${OUT_DIR}/${IMAGE_TAR}" "${OUT_DIR}/${BUNDLE_TAR}" "${OUT_DIR}/SHA256SUMS"
+          cat "${OUT_DIR}/SHA256SUMS"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          OUT_DIR="dist-release"
+          IMAGE_TAR="sqlfluff-ops-console-${TAG}-linux-arm64.tar.gz"
+          BUNDLE_TAR="sqlfluff-ops-console-${TAG}-arm64-offline.tar.gz"
+          IMAGE_SIZE="$(ls -lh "${OUT_DIR}/${IMAGE_TAR}" | awk '{print $5}')"
+          BUNDLE_SIZE="$(ls -lh "${OUT_DIR}/${BUNDLE_TAR}" | awk '{print $5}')"
+
+          cat > "${OUT_DIR}/RELEASE_NOTES.md" <<EOF
+          ## SQL 核验运维台 — ARM64 离线 Docker 部署包 (\`${TAG}\`)
+
+          本 Release 由 GitHub 原生 \`ubuntu-24.04-arm\` (aarch64) Runner 构建，并已完成容器只读根文件系统 + Demo 模式端到端冒烟验证。
+
+          ### 交付物说明
+          | 文件 | 大小 | 说明 |
+          |---|---|---|
+          | \`${BUNDLE_TAR}\` | ${BUNDLE_SIZE} | **一键离线部署完整包（推荐）**：内含 ARM64 Docker 镜像、\`docker-compose.yml\`、\`.env.example\`、Nginx 样例、备份/管理员脚本与 \`install-offline.sh\` |
+          | \`${IMAGE_TAR}\` | ${IMAGE_SIZE} | 纯 \`linux/arm64\` Docker 镜像压缩包（\`docker load -i\` 直接导入） |
+          | \`SHA256SUMS\` | — | SHA-256 完整性校验文件 |
+
+          ### 离线 ARM64 服务器快速部署
+          \`\`\`bash
+          # 1. 上传离线包至目标 ARM64 服务器并校验
+          sha256sum -c SHA256SUMS --ignore-missing
+
+          # 2. 解压并导入镜像
+          tar -xzf ${BUNDLE_TAR}
+          cd sqlfluff-ops-console-${TAG}-arm64-offline
+          ./install-offline.sh
+
+          # 3. 填写只读 MySQL 与首次管理员配置后启动（离线不构建/不拉取）
+          vi deploy/.env
+          OPS_IMAGE=sqlfluff-ops-console:${TAG} docker compose -f deploy/docker-compose.yml up -d --no-build
+
+          # 或者直接体验离线 Demo 模式（无需 MySQL，账号 admin / demo-admin-123）
+          ./install-offline.sh --demo
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "${OUT_DIR}/${BUNDLE_TAR}" \
+              "${OUT_DIR}/${IMAGE_TAR}" \
+              "${OUT_DIR}/SHA256SUMS" \
+              --clobber
+            gh release edit "${TAG}" --notes-file "${OUT_DIR}/RELEASE_NOTES.md"
+          else
+            gh release create "${TAG}" \
+              "${OUT_DIR}/${BUNDLE_TAR}" \
+              "${OUT_DIR}/${IMAGE_TAR}" \
+              "${OUT_DIR}/SHA256SUMS" \
+              --title "SQL 核验运维台 ${TAG} (linux/arm64 离线包)" \
+              --notes-file "${OUT_DIR}/RELEASE_NOTES.md"
+          fi
